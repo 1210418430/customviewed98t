@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.35
+// @version      15.36
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -1506,9 +1506,15 @@
     };
 
     // 比对用名字键：去扩展名、去空白、转小写
+    // 115 侧会把 / \ : * ? " < > | 这些字符吞掉或换成 _，
+    // 例如 ed2k 里的 「【破解/ED2K/xxx】.mp4」在目录里可能变成 「【破解_ED2K_xxx】.mp4」，
+    // 两边不归一化就永远匹配不上 → 改名被整批跳过（表现就是"文件名还是原来那段短名字"）
     const offline115NameKey = (s) => String(s || '')
         .replace(/\.[A-Za-z0-9]{1,8}$/, '')
-        .replace(/\s+/g, '')
+        .replace(/[\\/:*?"<>|_]/g, '')
+        // 全角版本也一并抹掉（115 / 资源站偶尔用全角）
+        .replace(/[／＼：＊？＂＜＞｜＿]/g, '')
+        .replace(/[\s\u3000]+/g, '')
         .toLowerCase();
 
     // 推送完成后按目标名改名
@@ -1568,16 +1574,42 @@
                 }
             }
 
-            // 只剩「1 条待改名 + 1 个新增条目」时，名字对不上也可确定是它，兜底认领
+            // 名字对不上时的兜底：新增条目数 >= 待认领数，就按「名字前缀相似度」贪心配对。
+            // 115 会把 / 换成 _、也可能按资源自身结构改成文件夹名，纯名字比较经常全灭
             const freeNew = newItems.filter(f => {
                 const fid = String(f.fid || f.cid || '');
                 return fid && !usedFids.has(fid);
             });
             const unresolved = list.filter(e => !resolved.has(e.link));
-            if (unresolved.length === 1 && freeNew.length === 1) {
-                const fid = String(freeNew[0].fid || freeNew[0].cid);
-                usedFids.add(fid);
-                resolved.set(unresolved[0].link, { fid, newName: unresolved[0].newName });
+            if (unresolved.length > 0 && freeNew.length >= unresolved.length) {
+                const onlyOne = (unresolved.length === 1 && freeNew.length === 1);
+                const cands = [];
+                unresolved.forEach(e => {
+                    const k = offline115NameKey(e.origName) || offline115NameKey(e.newName);
+                    freeNew.forEach(f => {
+                        const n = offline115NameKey(f.n || f.name || '');
+                        let score = 0;
+                        const len = Math.min(k.length, n.length);
+                        while (score < len && k[score] === n[score]) score++;
+                        cands.push({ e, f, score });
+                    });
+                });
+                cands.sort((a, b) => b.score - a.score);
+                let claimed = 0;
+                for (const c of cands) {
+                    if (resolved.has(c.e.link)) continue;
+                    // 多对多时只认「开头有共同部分」的，完全不相似的不硬配，免得改错文件
+                    if (!onlyOne && c.score <= 0) continue;
+                    const fid = String(c.f.fid || c.f.cid);
+                    if (!fid || usedFids.has(fid)) continue;
+                    usedFids.add(fid);
+                    resolved.set(c.e.link, { fid, newName: c.e.newName });
+                    claimed++;
+                }
+                if (claimed > 0) {
+                    log(`  ℹ️ 名字没完全对上，按相似度兜底认领 ${claimed} 项`);
+                    newItems.forEach(f => log(`     目录新增: ${f.n || f.name || '?'}`));
+                }
             }
 
             if (resolved.size >= list.length) break;
@@ -1628,12 +1660,24 @@
                 }
             }
         }
-        if (list.length > items.length) {
-            fail += list.length - items.length;
-            log(`  ⚠️ ${list.length - items.length} 项未能在目标目录中定位，已跳过（可稍后在 115 手动改名）`);
+        const unresolvedEntries = list.filter(e => !resolved.has(e.link));
+        if (unresolvedEntries.length > 0) {
+            fail += unresolvedEntries.length;
+            log(`  ⚠️ ${unresolvedEntries.length} 项未能在目标目录中定位，已加入重试队列（文件下完后点「🔄 重试改名」）`);
         }
         log(`✏️ 改名完成：${ok} 成功，${fail} 失败`);
-        return { ok, fail };
+        return { ok, fail, unresolved: unresolvedEntries };
+    };
+
+    // 改名没认领到的条目先攒着：115 离线还没落盘时（60 秒内目录里没出现新条目）改名会被跳过，
+    // 留个「🔄 重试改名」按钮，等文件下完再改，不用重新推送
+    const _pendingRenames = [];
+    const offline115RefreshRetryBtn = () => {
+        const b = document.getElementById('offline115-retry-rename');
+        if (!b) return;
+        const n = _pendingRenames.reduce((s, p) => s + p.entries.length, 0);
+        b.style.display = n > 0 ? '' : 'none';
+        b.innerText = `🔄 重试改名 (${n})`;
     };
 
     // 推送核心（列表页/详情页共用）：opts.title 存在时，推完按标题改名
@@ -1713,7 +1757,18 @@
             if (entries.length === 0) {
                 log(`  ⚠️ 标题套用规则后为空，未改名`);
             } else {
-                await offline115RenamePushed(targetCid, entries, log, beforeFids);
+                const rr = await offline115RenamePushed(targetCid, entries, log, beforeFids) || { ok: 0, fail: entries.length };
+                // 改名结果直接弹出来：以前只写进 115 面板的日志里，用户看不到，
+                // 很容易误以为"改成功了但只改了一半"
+                if (rr.ok > 0) {
+                    showToast(`✅ 已按标题改名 ${rr.ok} 项` + (rr.fail ? `，${rr.fail} 项未改` : ''), 'success');
+                } else {
+                    showToast(`⚠️ 改名未生效（${rr.fail} 项）：文件还没落盘或名字对不上，详情见 115 面板日志`, 'error');
+                }
+                if (rr.unresolved && rr.unresolved.length > 0) {
+                    _pendingRenames.push({ cid: targetCid, entries: rr.unresolved, beforeFids });
+                    offline115RefreshRetryBtn();
+                }
             }
             if (btn) { btn.innerText = origText; btn.disabled = false; }
         }
@@ -5771,6 +5826,7 @@
             </div>
         </div>
         <button type="button" id="offline115-push" style="padding:8px 15px; background:#fd7e14; color:#fff; border:none; border-radius:5px; cursor:pointer; font-size:13px; font-weight:bold;">☁️ 推送到115</button>
+        <button type="button" id="offline115-retry-rename" style="display:none; padding:8px 15px; background:#6f42c1; color:#fff; border:none; border-radius:5px; cursor:pointer; font-size:13px; font-weight:bold;">🔄 重试改名 (0)</button>
         <div id="offline115-log" style="font-size:11px; color:#666; max-height:120px; overflow-y:auto; white-space:pre-wrap;"></div>
         <div id="offline115-quota" style="font-size:11px; color:#888; text-align:center; padding-top:4px; border-top:1px dashed #eee;">配额加载中...</div>
     `;
@@ -6050,6 +6106,31 @@
         urlsTextarea.value = '';
         saveState('offline_115_urls', '');
     };
+
+    // 「🔄 重试改名」：把推送时没能定位到文件的改名任务再跑一遍（等 115 离线把文件落盘后）
+    {
+        const retryBtn = offline115Panel.querySelector('#offline115-retry-rename');
+        if (retryBtn) retryBtn.onclick = async () => {
+            if (_pendingRenames.length === 0) { offline115RefreshRetryBtn(); return; }
+            const logEl = document.getElementById('offline115-log');
+            const log = (m) => { if (logEl) { logEl.innerText += m + '\n'; logEl.scrollTop = logEl.scrollHeight; } };
+            retryBtn.disabled = true;
+            const batches = _pendingRenames.splice(0, _pendingRenames.length);
+            let ok = 0, fail = 0;
+            for (const b of batches) {
+                const rr = await offline115RenamePushed(b.cid, b.entries, log, b.beforeFids) || { ok: 0, fail: b.entries.length };
+                ok += rr.ok; fail += rr.fail;
+                if (rr.unresolved && rr.unresolved.length > 0) {
+                    _pendingRenames.push({ cid: b.cid, entries: rr.unresolved, beforeFids: b.beforeFids });
+                }
+            }
+            retryBtn.disabled = false;
+            offline115RefreshRetryBtn();
+            if (ok > 0) showToast(`✅ 重试改名成功 ${ok} 项` + (fail ? `，仍失败 ${fail} 项` : ''), 'success');
+            else showToast(`⚠️ 仍然没改上（${fail} 项）：115 可能还在解析，等一会儿再试`, 'error');
+        };
+        offline115RefreshRetryBtn();
+    }
 
     offline115Panel.querySelector('#offline115-push').onclick = async () => {
         const cidInput = document.getElementById('offline115-cid').value.trim();
