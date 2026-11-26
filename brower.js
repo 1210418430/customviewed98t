@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.37
+// @version      15.38
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -1796,6 +1796,20 @@
         b.innerText = `🔄 重试改名 (${n})`;
     };
 
+    // 推送全部成功 → 按钮永久锁成绿色「✅ 5/5」，不再恢复成可点状态
+    // 之前是 3 秒后恢复原文案，手一滑就会把同一批链接再推一遍（115 里会变成重复任务）
+    const lock115PushBtn = (btn, ok, total) => {
+        if (!btn) return;
+        btn.dataset.customPushed = '1';
+        btn.innerText = `✅ ${ok}/${total}`;
+        btn.disabled = true;
+        btn.style.background = '#28a745';
+        btn.style.color = '#fff';
+        btn.style.cursor = 'default';
+        btn.style.opacity = '1';
+        btn.title = '已推送成功，按钮已锁定（刷新页面可恢复）';
+    };
+
     // 推送核心（列表页/详情页共用）：opts.title 存在时，推完按标题改名
     const offline115PushLinks = async (links, btn, opts = {}) => {
         const folderNameOverride = opts.folderNameOverride;
@@ -1853,11 +1867,17 @@
         }
         log(`🎉 推送完成：${ok} 成功，${fail} 失败`);
 
+        const allOk = (fail === 0 && ok > 0);
         const willRename = !!(title && pushed.length > 0);
         if (btn) {
             btn.innerText = `✅ ${ok}/${links.length}`;
-            // 改名期间保持禁用，避免重复推送
-            if (!willRename) setTimeout(() => { btn.innerText = origText; btn.disabled = false; }, 3000);
+            if (allOk) {
+                // 全部成功：直接锁死，不再返回可点状态
+                lock115PushBtn(btn, ok, links.length);
+            } else if (!willRename) {
+                // 有失败：3 秒后恢复，允许重试
+                setTimeout(() => { btn.innerText = origText; btn.disabled = false; }, 3000);
+            }
         }
 
         // 按帖子标题改名（仅新按钮触发）
@@ -1887,7 +1907,8 @@
                     offline115RefreshRetryBtn();
                 }
             }
-            if (btn) { btn.innerText = origText; btn.disabled = false; }
+            // 全部成功的按钮已锁定，改名结束后不要把它恢复成可点状态
+            if (btn && btn.dataset.customPushed !== '1') { btn.innerText = origText; btn.disabled = false; }
         }
 
         const quotaEl = document.getElementById('offline115-quota');
