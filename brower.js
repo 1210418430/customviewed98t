@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.36
+// @version      15.37
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -76,6 +76,7 @@
         resetWidthPx: GM_getValue('custom_reset_width_px', 1500),
         hiddenTids: GM_getValue('custom_hidden_tids', []),
         hiddenTidsMaxDays: GM_getValue('custom_hidden_tids_max_days', 30),
+        logBubble: GM_getValue('custom_log_bubble', true),
         panelMinimized: false,
         panelStartMinimized: GM_getValue('custom_panel_start_minimized', false),
         panelPosition: GM_getValue('custom_panel_position', 'bottom-right'), // 'bottom-right' | 'center' | 'top-left'
@@ -329,6 +330,14 @@
             /* 按钮行移动端不换行溢出处理 */
             .custom-extracted > div[style*="display:flex"] {
                 flex-wrap: wrap !important;
+            }
+            /* 日志气泡：手机上占满整行宽度 */
+            #custom-log-bubbles {
+                left: 8px !important;
+                right: 8px !important;
+                bottom: 12px !important;
+                max-width: none !important;
+                align-items: stretch !important;
             }
         }
 
@@ -838,6 +847,113 @@
         setTimeout(() => { toast.style.opacity = '0'; }, delay);
         setTimeout(() => { toast.remove(); }, delay + 500);
     };
+
+    // ================= 日志气泡：把 console / 面板日志直接弹到页面上 =================
+    // 以前这些信息只在 F12 控制台或 115 面板里，用户看不到。这里统一弹成右下角气泡：
+    // 相同内容 3 秒内去重、队列每 180ms 放一条、同屏最多 5 条、6 秒自动消失、点一下立刻关
+    const LOG_BUBBLE_MAX = 5;
+    const LOG_BUBBLE_TTL = 6000;
+    const LOG_BUBBLE_DEDUP_MS = 3000;
+    let _logBubbleHost = null;
+    const _logBubbleQueue = [];
+    const _logBubbleSeen = new Map();
+    let _logBubbleDraining = false;
+
+    const LOG_BUBBLE_STYLE = {
+        log:   { bg: '#343a40', icon: 'ℹ️' },
+        info:  { bg: '#0d6efd', icon: 'ℹ️' },
+        warn:  { bg: '#e67e22', icon: '⚠️' },
+        error: { bg: '#dc3545', icon: '❌' },
+        panel: { bg: '#495057', icon: '📋' },
+    };
+
+    const ensureLogBubbleHost = () => {
+        if (_logBubbleHost && _logBubbleHost.isConnected) return _logBubbleHost;
+        const host = document.createElement('div');
+        host.id = 'custom-log-bubbles';
+        host.style.cssText = 'position:fixed; left:12px; bottom:20px; z-index:299000; display:flex; '
+            + 'flex-direction:column; align-items:flex-start; gap:6px; max-width:min(380px,46vw); pointer-events:none;';
+        (document.body || document.documentElement).appendChild(host);
+        _logBubbleHost = host;
+        return host;
+    };
+
+    const removeLogBubble = (el) => {
+        if (!el || !el.isConnected) return;
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(6px)';
+        setTimeout(() => el.remove(), 220);
+    };
+
+    const showLogBubble = (text, level) => {
+        const host = ensureLogBubbleHost();
+        const st = LOG_BUBBLE_STYLE[level] || LOG_BUBBLE_STYLE.log;
+        const el = document.createElement('div');
+        el.className = 'custom-log-bubble';
+        el.style.cssText = 'pointer-events:auto; cursor:pointer; max-width:100%; background:' + st.bg
+            + '; color:#fff; font-size:12px; line-height:1.5; padding:7px 10px; border-radius:6px;'
+            + 'box-shadow:0 3px 10px rgba(0,0,0,.28); word-break:break-word; white-space:pre-wrap;'
+            + 'opacity:0; transform:translateY(6px); transition:opacity .2s, transform .2s;';
+        el.textContent = st.icon + ' ' + text;
+        el.title = '点击关闭这条日志';
+        el.onclick = () => removeLogBubble(el);
+        host.appendChild(el);
+        while (host.children.length > LOG_BUBBLE_MAX) removeLogBubble(host.firstElementChild);
+        requestAnimationFrame(() => { el.style.opacity = '1'; el.style.transform = 'none'; });
+        setTimeout(() => removeLogBubble(el), LOG_BUBBLE_TTL);
+    };
+
+    const drainLogBubbles = () => {
+        if (_logBubbleDraining) return;
+        _logBubbleDraining = true;
+        const step = () => {
+            const item = _logBubbleQueue.shift();
+            if (!item) { _logBubbleDraining = false; return; }
+            showLogBubble(item.text, item.level);
+            setTimeout(step, 180);
+        };
+        step();
+    };
+
+    const pushLogBubble = (text, level = 'log') => {
+        if (!STATE.logBubble) return;
+        let t = String(text == null ? '' : text).replace(/[ \t]+/g, ' ').trim();
+        if (!t) return;
+        // 逐条进度（"[3/20] ✅ ..."）刷屏意义不大，合并成一条汇总
+        if (/^\[\d+\/\d+\]/.test(t)) return;
+        if (t.length > 180) t = t.slice(0, 180) + '…';
+        const key = level + '|' + t;
+        const now = Date.now();
+        if (now - (_logBubbleSeen.get(key) || 0) < LOG_BUBBLE_DEDUP_MS) return;
+        _logBubbleSeen.set(key, now);
+        if (_logBubbleSeen.size > 400) _logBubbleSeen.clear();
+        _logBubbleQueue.push({ text: t, level });
+        if (_logBubbleQueue.length > 40) _logBubbleQueue.splice(0, _logBubbleQueue.length - 40);
+        drainLogBubbles();
+    };
+
+    // console 桥接：原输出照旧写控制台，同时弹气泡
+    (function _bridgeConsoleToBubbles() {
+        ['log', 'info', 'warn', 'error'].forEach(level => {
+            const orig = console[level] ? console[level].bind(console) : function () {};
+            console[level] = function (...args) {
+                try { orig(...args); } catch (e) {}
+                try {
+                    if (!STATE.logBubble) return;
+                    const txt = args.map(a => {
+                        if (typeof a === 'string') return a;
+                        if (a instanceof Error) return a.message;
+                        if (a === null || a === undefined) return String(a);
+                        if (typeof a === 'object') {
+                            try { return JSON.stringify(a); } catch (e) { return String(a); }
+                        }
+                        return String(a);
+                    }).join(' ');
+                    pushLogBubble(txt, level);
+                } catch (e) { /* 气泡本身出错不能影响页面 */ }
+            };
+        });
+    })();
 
     // 持久化 Toast：手动关闭 + 可复制，用于 Gist 备份等关键操作反馈
     let _persistentToastStack = 0;
@@ -1696,6 +1812,7 @@
 
         const log = (msg) => {
             if (logEl) { logEl.innerText += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
+            pushLogBubble(msg, 'panel');
         };
 
         log(`\n--- ${logTag} (${links.length} 条) ---`);
@@ -4354,6 +4471,29 @@
     hideTidsDaysRow.appendChild(hideTidsDaysSelect);
     settingsPanel.appendChild(hideTidsDaysRow);
 
+    // 日志气泡开关
+    const logBubbleRow = document.createElement('div');
+    logBubbleRow.style.cssText = 'display:flex; align-items:center; justify-content:space-between; padding-bottom:10px; border-bottom:1px dashed #ccc;';
+    const logBubbleLabel = document.createElement('span');
+    logBubbleLabel.innerText = '📢 日志气泡（console / 面板日志弹到页面）';
+    logBubbleLabel.style.cssText = 'font-size:13px; font-weight:bold; color:#333;';
+    const logBubbleSwitch = document.createElement('input');
+    logBubbleSwitch.type = 'checkbox';
+    logBubbleSwitch.checked = !!STATE.logBubble;
+    logBubbleSwitch.style.cssText = 'cursor:pointer; width:16px; height:16px;';
+    logBubbleSwitch.onchange = (e) => {
+        STATE.logBubble = e.target.checked;
+        saveState('custom_log_bubble', STATE.logBubble);
+        if (!STATE.logBubble) {
+            const host = document.getElementById('custom-log-bubbles');
+            if (host) host.innerHTML = '';
+        }
+        showToast(STATE.logBubble ? '📢 已开启日志气泡' : '🔕 已关闭日志气泡', 'info');
+    };
+    logBubbleRow.appendChild(logBubbleLabel);
+    logBubbleRow.appendChild(logBubbleSwitch);
+    settingsPanel.appendChild(logBubbleRow);
+
     // 隐藏记录管理（放在设置面板中，避免误触）
     const hiddenTidsManageWrap = document.createElement('div');
     hiddenTidsManageWrap.style.cssText = 'padding-bottom: 10px; border-bottom: 1px dashed #ccc;';
@@ -6054,6 +6194,8 @@
 
     // 日志辅助函数（限制行数）
     const logToPanel = (logEl, msg) => {
+        // 面板日志同时弹成气泡：115 操作时面板往往是关着的，不弹出来用户根本看不到进度
+        pushLogBubble(msg, 'panel');
         if (!logEl) return;
         logEl.innerText += msg + '\n';
         // 限制行数
@@ -6113,7 +6255,7 @@
         if (retryBtn) retryBtn.onclick = async () => {
             if (_pendingRenames.length === 0) { offline115RefreshRetryBtn(); return; }
             const logEl = document.getElementById('offline115-log');
-            const log = (m) => { if (logEl) { logEl.innerText += m + '\n'; logEl.scrollTop = logEl.scrollHeight; } };
+            const log = (m) => { if (logEl) { logEl.innerText += m + '\n'; logEl.scrollTop = logEl.scrollHeight; } pushLogBubble(m, 'panel'); };
             retryBtn.disabled = true;
             const batches = _pendingRenames.splice(0, _pendingRenames.length);
             let ok = 0, fail = 0;
@@ -6153,26 +6295,33 @@
         // 如果指定了新文件夹名，先创建（已存在则查找其CID）
         if (newFolder) {
             logEl.innerText += `📁 正在创建文件夹「${newFolder}」...\n`;
+            pushLogBubble(`📁 正在创建文件夹「${newFolder}」...\n`, 'panel');
             try {
                 const createResp = await offline115CreateFolder(targetCid, newFolder);
                 if (createResp.state && createResp.cid) {
                     targetCid = createResp.cid;
                     logEl.innerText += `✅ 文件夹创建成功 (CID: ${targetCid})\n`;
+                    pushLogBubble(`✅ 文件夹创建成功 (CID: ${targetCid})\n`, 'panel');
                 } else if (createResp.errno === 20004 || (createResp.error && createResp.error.includes('已存在'))) {
                     // 文件夹已存在，查找其CID
                     logEl.innerText += `ℹ️ 文件夹已存在，正在查找...\n`;
+                    pushLogBubble(`ℹ️ 文件夹已存在，正在查找...\n`, 'panel');
                     const existingCid = await offline115FindFolder(targetCid, newFolder);
                     if (existingCid) {
                         targetCid = existingCid;
                         logEl.innerText += `✅ 找到已有文件夹 (CID: ${targetCid})\n`;
+                        pushLogBubble(`✅ 找到已有文件夹 (CID: ${targetCid})\n`, 'panel');
                     } else {
                         logEl.innerText += `⚠️ 未找到同名文件夹，将推送到当前目录\n`;
+                        pushLogBubble(`⚠️ 未找到同名文件夹，将推送到当前目录\n`, 'panel');
                     }
                 } else {
                     logEl.innerText += `⚠️ 文件夹创建返回异常: ${JSON.stringify(createResp)}\n`;
+                    pushLogBubble(`⚠️ 文件夹创建返回异常: ${JSON.stringify(createResp)}\n`, 'panel');
                 }
             } catch (err) {
                 logEl.innerText += `❌ 文件夹创建失败: ${err.message}\n`;
+                pushLogBubble(`❌ 文件夹创建失败: ${err.message}\n`, 'panel');
             }
         }
 
@@ -6182,26 +6331,32 @@
             const url = urls[i];
             const short = url.length > 60 ? url.substring(0, 60) + '...' : url;
             logEl.innerText += `[${i + 1}/${urls.length}] 推送: ${short}\n`;
+            pushLogBubble(`[${i + 1}/${urls.length}] 推送: ${short}\n`, 'panel');
             try {
                 const resp = await offline115AddTask(url, targetCid);
                 if (resp.state === true || resp.state === 'true') {
                     logEl.innerText += `  ✅ 成功\n`;
+                    pushLogBubble(`  ✅ 成功\n`, 'panel');
                     success++;
                 } else if (resp.error_code === 10008) {
                     logEl.innerText += `  ⚠️ 任务已存在\n`;
+                    pushLogBubble(`  ⚠️ 任务已存在\n`, 'panel');
                     success++;
                 } else {
                     logEl.innerText += `  ❌ 失败: ${resp.error_msg || JSON.stringify(resp)}\n`;
+                    pushLogBubble(`  ❌ 失败: ${resp.error_msg || JSON.stringify(resp)}\n`, 'panel');
                     fail++;
                 }
             } catch (err) {
                 logEl.innerText += `  ❌ 错误: ${err.message}\n`;
+                pushLogBubble(`  ❌ 错误: ${err.message}\n`, 'panel');
                 fail++;
             }
             logEl.scrollTop = logEl.scrollHeight;
         }
 
         logEl.innerText += `\n🎉 推送完成：${success} 成功，${fail} 失败`;
+        pushLogBubble(`\n🎉 推送完成：${success} 成功，${fail} 失败`, 'panel');
         pushBtn.disabled = false;
         pushBtn.innerText = '☁️ 推送到115';
 
