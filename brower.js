@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.42
+// @version      15.43
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -1028,7 +1028,11 @@
                 method: 'GET',
                 url: LOG_SERVER + '/ping',
                 timeout: 1200,
-                onload: (r) => { _logSrvOk = (r && r.status === 200); res(_logSrvOk); },
+                onload: (r) => {
+                    _logSrvOk = (r && r.status === 200);
+                    if (_logSrvOk) _flushLogSrv();   // 把连上之前积压的打点补发出去
+                    res(_logSrvOk);
+                },
                 onerror: () => { _logSrvOk = false; res(false); },
                 ontimeout: () => { _logSrvOk = false; res(false); }
             });
@@ -1043,10 +1047,13 @@
             .join('\n');
         if (!lines) return;
 
-        // 优先走本地服务（不需要选文件、不占主线程）
+        // 一律先进缓冲：初始化阶段的打点（wrapRanklistRows / initNodes / applyListColumns）
+        // 往往发生在 probe 成功之前，直接丢弃会丢掉最关键的启动数据
+        _logSrvBuf.push(lines);
+        if (_logSrvBuf.length > 4000) _logSrvBuf.splice(0, _logSrvBuf.length - 4000);
+
+        // 连上了就发（没连上就等 probe 成功后一起补发）
         if (_logSrvOk) {
-            _logSrvBuf.push(lines);
-            if (_logSrvBuf.length > 4000) _logSrvBuf.splice(0, _logSrvBuf.length - 4000);
             if (_logSrvTimer) return;
             _logSrvTimer = setTimeout(() => { _logSrvTimer = 0; _flushLogSrv(); }, 500);
             return;
@@ -1780,6 +1787,10 @@
     const offline115BuildTitleName = (title, origName, index, total) => {
         let base = offline115SanitizeName(offline115ApplyRenameRules(title || ''));
         if (!base) return '';
+        // 保护：删除规则可能把标题削得只剩一两个字（实测出现过改成 "S"、改成空名的情况）。
+        // 标题本身够长、结果却短得离谱，就当作规则配错了，宁可不动
+        const _rawLen = String(title || '').replace(/\s+/g, '').length;
+        if (_rawLen >= 6 && base.replace(/\s+/g, '').length < 3) return '';
         const orig = offline115SanitizeName(origName || '');
         if (total > 1) {
             base = orig ? `${base} - ${orig}` : `${base} (${index + 1})`;
@@ -1937,7 +1948,9 @@
             } else {
                 emptyRounds = 0;
             }
-            await new Promise(r => setTimeout(r, 3000));
+            // 轮询间隔递增（3s → 4.5s → 6s → … 最多 8s）：大目录每次列目录要几百毫秒，
+            // 每 3 秒全量扫一遍会让页面一直发黏（实测改名等了 11 秒 = 扫了 3-4 遍）
+            await new Promise(r => setTimeout(r, Math.min(3000 + emptyRounds * 1500, 8000)));
         }
 
         const items = [];
@@ -3147,7 +3160,7 @@
         _nodeQueueRaf = 0;
         const t0 = performance.now();
         let n = 0;
-        while (_nodeQueue.length && n < 8 && performance.now() - t0 < 12) {
+        while (_nodeQueue.length && n < 5 && performance.now() - t0 < 8) {
             const tb = _nodeQueue.shift();
             n++;
             try { processThreadNode(tb); } catch (err) { console.error('[自定义] 处理卡片失败', err); }
