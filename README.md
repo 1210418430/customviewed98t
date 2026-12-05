@@ -4,7 +4,7 @@
 
 ## 版本
 
-当前版本：**v15.38**
+当前版本：**v15.39**
 
 ## 安装与更新
 
@@ -122,6 +122,42 @@ README.md          — 本文件
 - Tampermonkey 扩展
 
 ## 变更日志
+
+### v15.39
+> 修排行榜卡片初始化卡顿：最大长任务 925ms → 174ms
+
+用 CPU Profiler 在 100 行排行榜夹具上采样，抓到 **1 个 925ms 长任务 + 33 个 50-104ms 的连续长任务**
+（也就是用户感觉"卡住一下、随后一直黏"的体感）。
+
+热点归因（self time）：
+
+| 函数 | 优化前 | 优化后 |
+|---|---|---|
+| `processThreadNode` | 658ms | **17ms** |
+| `ensureTitleCopy` | 411ms | **2ms** |
+| `unblockStickyAncestors` | 75ms | **6ms** |
+| `detectTopBarHeight` | 55ms | **9ms** |
+| `updateMinBtnPos` | 109ms | **35ms** |
+| `(program)` 浏览器布局/样式 | 1698ms | **256ms** |
+| **最大长任务** | **925ms** | **174ms** |
+| **长任务数量** | **33** | **1** |
+
+根因：**`innerText` 强制同步布局**。`processThreadNode` / `ensureTitleCopy` 里读 `link.innerText`、
+`authorNode.innerText`，每读一次都会 flush 一次样式+布局；而循环里刚插完 DOM（布局已失效），
+于是 100 张卡片 = 100 次全量重排。
+
+修复：
+
+1. 热路径 `innerText` → `textContent`（补 `\s+` 归一化，标题/作者文本语义不变）
+2. `unblockStickyAncestors` 把**处理过的祖先节点全部缓存**（原来只缓存 `overflow:visible` 的，
+   被改成 `clip` 的节点既不是 hidden 也不是 visible，每张卡片都要重读一遍 computed style）
+3. `detectTopBarHeight` 缓存命中的元素（原来每次 7 个 `querySelector` + `getComputedStyle`），
+   滚动探测加 120ms 节流
+4. `ensureCardHead` 里不再单独解 overflow，统一交给 `applyStickyFix()` 对整张表处理一次
+5. 滚动小球显隐从 rAF 改成 200ms 防抖（原来每次 DOM 变化都读 `scrollHeight`，强制全页重排）
+6. 面板折叠按钮定位从每次 rAF 改成 100ms 合并
+
+功能回归：100 卡片 / 100 吸顶头 / 100 meta 行 / 3 列 / 提取 3 套（购买条 + 链接面板 + 图片）全部正常，0 异常。
 
 ### v15.38
 > 推送成功后按钮锁定成绿色，不再恢复成可点状态

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.38
+// @version      15.39
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -2637,9 +2637,10 @@
                     if (ox === 'hidden') node.style.setProperty('overflow-x', 'clip', 'important');
                     if (oy === 'hidden') node.style.setProperty('overflow-y', 'clip', 'important');
                     if (cs.display === 'block') node.style.setProperty('display', 'flow-root', 'important');
-                } else if (ox === 'visible' && oy === 'visible') {
-                    stickyKnownVisible.add(node);
                 }
+                // 无论有没有改过都记下来：改成 clip 之后 overflow 既不是 hidden 也不是 visible，
+                // 不记的话每张卡片都会把它重新读一遍 computed style（100 张卡片 = 100 次强制样式计算）
+                stickyKnownVisible.add(node);
             }
             node = node.parentElement;
         }
@@ -2707,8 +2708,8 @@
         // 标题后面挂一个字号调节按钮
         if (link.parentNode === head) link.insertAdjacentElement('afterend', makeFontBtn());
         else head.appendChild(makeFontBtn());
-        // 顺手解开会阻断 sticky 的 overflow:hidden（含 th/tr/tbody 与页面外层容器）
-        unblockStickyAncestors(head);
+        // 解 overflow 的事交给 applyStickyFix() 统一做：那里对整张表的所有 head 只处理一遍，
+        // 放在这里会让每张卡片都跑一次祖先链（100 张 = 600 次 getComputedStyle，实测 65ms）
         return head;
     };
 
@@ -2764,7 +2765,7 @@
             if (existing) existing.remove();
             return;
         }
-        const text = (link.innerText || '').trim();
+        const text = (link.textContent || '').replace(/\s+/g, ' ').trim();
         if (!text) return;
         if (existing) {
             if (existing.textContent !== text) existing.textContent = text;
@@ -2796,14 +2797,14 @@
         let link = findTitleLink(tbody);
         if (!link) return;
 
-        const title = link.innerText;
+        const title = (link.textContent || '').replace(/\s+/g, ' ').trim();
         const url = link.href;
 
         // 标题吸顶容器（多列卡片里长帖向下滚动时，标题常驻顶部）
         const cardHead = ensureCardHead(tbody, link);
 
         const authorNode = tbody.querySelector('td.by cite a');
-        const authorName = authorNode ? authorNode.innerText.trim() : '';
+        const authorName = authorNode ? (authorNode.textContent || '').replace(/\s+/g, ' ').trim() : '';
         let authorUID = '';
         if (authorNode && authorNode.href) {
             try {
@@ -2891,10 +2892,10 @@
         document.querySelectorAll('tbody[id^="normalthread_"]').forEach(tbody => {
             let link = findTitleLink(tbody);
             if (!link) return;
-            const title = link.innerText;
+            const title = (link.textContent || '').replace(/\s+/g, ' ').trim();
 
             const authorNode = tbody.querySelector('td.by cite a');
-            const authorName = authorNode ? authorNode.innerText.trim() : '';
+            const authorName = authorNode ? (authorNode.textContent || '').replace(/\s+/g, ' ').trim() : '';
             let authorUID = '';
             if (authorNode && authorNode.href) {
                 try { authorUID = new URL(authorNode.href, location.href).searchParams.get('uid'); } catch(e) {}
@@ -3029,18 +3030,23 @@
     }
 
     // 探测顶部固定导航栏（#nv 等）的高度，作为吸顶偏移，避免标题被导航栏压住
+    const _TOP_BAR_SELS = ['#nv', '#hd', '.hdc', '#toptb', 'header', '.header', '.navbar'];
+    let _topBarEls = null;
     const detectTopBarHeight = () => {
+        // 选择器结果缓存起来：滚动时这个方法每秒会被调用几十次，
+        // 每次都跑 7 次 querySelector + getComputedStyle 太浪费
+        if (!_topBarEls || _topBarEls.some(el => !el.isConnected)) {
+            _topBarEls = _TOP_BAR_SELS.map(sel => document.querySelector(sel)).filter(Boolean);
+        }
         let h = 0;
-        ['#nv', '#hd', '.hdc', '#toptb', 'header', '.header', '.navbar'].forEach(sel => {
-            const el = document.querySelector(sel);
-            if (!el) return;
+        for (const el of _topBarEls) {
             const cs = getComputedStyle(el);
-            if (cs.position !== 'fixed' && cs.position !== 'sticky') return;
+            if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
             const r = el.getBoundingClientRect();
-            if (r.height < 8 || r.height > 200) return;
-            if (r.top > 4 || r.bottom < 8) return;
+            if (r.height < 8 || r.height > 200) continue;
+            if (r.top > 4 || r.bottom < 8) continue;
             h = Math.max(h, Math.round(r.bottom));
-        });
+        }
         return h;
     };
 
@@ -3060,7 +3066,13 @@
                 }
             });
         };
-        window.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(update); }, { passive: true });
+        let _lastTopBarTs = 0;
+        window.addEventListener('scroll', () => {
+            const now = performance.now();
+            if (now - _lastTopBarTs < 120) return;
+            _lastTopBarTs = now;
+            if (!raf) raf = requestAnimationFrame(update);
+        }, { passive: true });
         window.addEventListener('resize', update);
     };
 
@@ -7875,18 +7887,19 @@
         // 页面可滚动就显示（同时受开关控制）
         // 注意：读 scrollHeight 会强制同步布局，所以合并到一帧里只做一次，
         // 否则 body 上每次 DOM 变化（提取/翻页/Toast）都会触发一次全页重排
-        let _visRaf = 0;
+        let _visTimer = 0;
         const _checkVisibility = () => {
-            if (_visRaf) return;
-            _visRaf = requestAnimationFrame(() => {
-                _visRaf = 0;
+            // 防抖：卡片批量初始化时会连续触发上百次，每次都读 scrollHeight 会强制全页重排
+            if (_visTimer) clearTimeout(_visTimer);
+            _visTimer = setTimeout(() => {
+                _visTimer = 0;
                 if (!STATE.scrollBallEnabled) {
                     if (b.style.display !== 'none') b.style.display = 'none';
                     return;
                 }
                 const need = document.documentElement.scrollHeight > window.innerHeight * 1.2 ? 'flex' : 'none';
                 if (b.style.display !== need) b.style.display = need;
-            });
+            }, 200);
         };
         _checkVisibility();
         // 监听 DOM 变化 + 滚动（多页加载后页面变长）
@@ -7981,10 +7994,14 @@
         minimizeBtn.style.left = (rect.right - 16) + 'px';
     };
     // 滚动时每帧只算一次（getBoundingClientRect 会强制布局）
-    let _minBtnRaf = 0;
+    let _minBtnTimer = 0;
     const updateMinBtnPosSoon = () => {
-        if (_minBtnRaf) return;
-        _minBtnRaf = requestAnimationFrame(() => { _minBtnRaf = 0; updateMinBtnPos(); });
+        // 面板构建/展开时会连续触发几十次，每次都读 rect 会强制布局，这里合并成 100ms 一次
+        if (_minBtnTimer) clearTimeout(_minBtnTimer);
+        _minBtnTimer = setTimeout(() => {
+            _minBtnTimer = 0;
+            requestAnimationFrame(updateMinBtnPos);
+        }, 100);
     };
     updateMinBtnPos();
     new MutationObserver(updateMinBtnPosSoon).observe(panel, { attributes: true, childList: true, subtree: true });
