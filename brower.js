@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.39
+// @version      15.40
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -490,23 +490,43 @@
         table.custom-grid-mode .custom-extracted button {
             max-width: 100%;
         }
-        /* 窄卡片内图片：保持原始大小，只做最大宽度约束，不再强制放大铺满 */
+        /* 卡片内图片：多张时统一高度 + 自动换行，一行尽量铺满，竖图不会独占一行 */
         table.custom-grid-mode .custom-extracted img {
             width: auto !important;
             max-width: 100% !important;
             height: auto !important;
-            max-height: none !important;
             object-fit: contain !important;
             border-radius: 4px;
             vertical-align: top;
         }
-        /* 纵向堆叠模式（非横向滚动）下一行一张，按原本尺寸显示 */
-        table.custom-grid-mode .custom-extracted > div:not([style*="overflow-x"]) img {
+        /* 图片容器（纵向模式）：flex 流式排列；横向滚动模式仍保持单行 */
+        .custom-img-wrap {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            align-items: flex-start;
+        }
+        .custom-img-wrap.custom-img-scroll {
+            display: block;
+            flex-wrap: nowrap;
+            white-space: nowrap;
+            overflow-x: auto;
+        }
+        table.custom-grid-mode .custom-img-wrap img {
             display: block !important;
-            margin: 0 0 6px 0 !important;
+            margin: 0 !important;
+        }
+        /* 多图：统一高度（设置里的「图片显示高度」），竖图/横图都参与流式排列；
+           只有一张图时不限高，保持原始尺寸 */
+        .custom-img-wrap:not(.custom-img-scroll) img:not(:only-child) {
+            max-height: var(--custom-img-h, 120px) !important;
+            width: auto !important;
+            height: auto !important;
+            object-fit: contain !important;
         }
         /* 卡片标题吸顶：卡片内容（图片/链接）比屏幕还高时，向下滚动标题始终可见 */
-        table.custom-grid-mode .custom-card-head {
+        /* 单列 / 多列都用：标题容器吸顶（单列模式下 th 内的 div 同样可以 sticky） */
+        .custom-card-head {
             position: sticky;            /* 由脚本探测顶部固定导航栏高度后写入，避免标题被导航栏压住 */
             top: var(--custom-sticky-top, 0px);
             z-index: 6;
@@ -520,7 +540,7 @@
             box-shadow: 0 4px 8px -6px rgba(0,0,0,0.35);
         }
         /* 关掉吸顶（设置里可关）：不再有 sticky 计算，也不再为每张卡片建滚动容器 */
-        table.custom-grid-mode.custom-no-sticky .custom-card-head {
+        .custom-no-sticky .custom-card-head {
             position: static;
             max-height: none;
             overflow: visible;
@@ -2664,6 +2684,13 @@
     const applyStickyTitleFont = () => {
         document.documentElement.style.setProperty('--custom-title-fs', STATE.stickyTitleFont + 'px');
     };
+
+    // 图片统一高度：设置里可能存成 "120" 或 "120px"，统一补单位后写到 CSS 变量
+    const applyImageHeightVar = () => {
+        const v = String(STATE.imageSize || '120px').trim();
+        document.documentElement.style.setProperty('--custom-img-h', /^\d+(\.\d+)?$/.test(v) ? v + 'px' : v);
+    };
+    applyImageHeightVar();
     const setStickyTitleFont = (px) => {
         STATE.stickyTitleFont = Math.max(14, Math.min(30, px));
         saveState('custom_sticky_title_font', STATE.stickyTitleFont);
@@ -3342,6 +3369,9 @@
             table.style.removeProperty('--custom-cols');
             restoreStickyAncestors();
             fixTableColumnWidths();
+            // 单列同样要吸顶：设吸顶偏移 + 解开阻断 sticky 的 overflow
+            table.classList.toggle('custom-no-sticky', !STATE.stickyHeadEnabled);
+            applyStickyFix(table);
             return;
         }
         const oldColgroup = table.querySelector('colgroup[data-custom-colgroup]');
@@ -5264,8 +5294,9 @@
 
         // 吸顶区（标题容器）：收藏按钮、链接操作面板都挂到这里，滚动时跟着标题一起钉在顶部。
         // 仅多列布局下启用；单列（原始表格）保持原样，避免按钮跑到图片上方
-        const _inGrid = !!(tbody.closest('table') && tbody.closest('table').classList.contains('custom-grid-mode'));
-        const stickyHost = _inGrid ? tbody.querySelector('.custom-card-head') : null;
+        // 单列也要吸顶：只要建过 .custom-card-head 就把购买条 / 链接面板 / 回复按钮挂进去，
+        // 和多列保持一致（单列不搬作者/热度单元格，否则表格列会塌）
+        const stickyHost = tbody.querySelector('.custom-card-head');
         if (stickyHost) {
             // 刷新时清掉上一轮的吸顶附属块，避免重复堆积
             stickyHost.querySelectorAll('[data-custom-sticky-part]').forEach(n => n.remove());
@@ -5283,6 +5314,10 @@
         if (allImages.length > 0) {
             const imgWrap = document.createElement('div');
             const _isScroll = STATE.imageDisplayMode === 'scroll';
+            // 多图：统一高度后 flex 换行，一行尽量铺满（竖图也不会独占一行）
+            // 单图：保持原始尺寸，只受卡片宽度限制
+            const _multiImg = allImages.length > 1;
+            imgWrap.className = 'custom-img-wrap' + (_isScroll ? ' custom-img-scroll' : '');
             if (_isScroll) {
                 // 横向滚动模式
                 imgWrap.style.cssText = 'overflow-x:auto; white-space:nowrap; padding:4px 0; -webkit-overflow-scrolling:touch;';
@@ -5302,7 +5337,8 @@
                 } else {
                     // 默认纵向堆叠模式（用临时容器接管 innerHTML，再逐个子节点搬进来，保持追加顺序）
                     const tmp = document.createElement('div');
-                    tmp.innerHTML = slice.map(src => `<img src="${src}" data-idx="${_shown++}" style="max-height:${STATE.imageSize}; max-width:100%; object-fit:cover; border-radius:4px; margin-right:5px; cursor:pointer;">`).join('');
+                    const _h = _multiImg ? `max-height:${STATE.imageSize};` : '';
+                    tmp.innerHTML = slice.map(src => `<img src="${src}" data-idx="${_shown++}" style="${_h} max-width:100%; height:auto; object-fit:contain; border-radius:4px; cursor:pointer;">`).join('');
                     while (tmp.firstChild) imgWrap.appendChild(tmp.firstChild);
                 }
             };
@@ -5801,7 +5837,7 @@
                 const linkListDiv = document.createElement('div');
                 linkListDiv.className = 'custom-link-list';
                 // 多列卡片里链接面板是吸顶的一部分，列表高度压小一点，避免吸顶区过高
-                const linkListMax = _inGrid ? '110px' : '200px';
+                const linkListMax = stickyHost ? '110px' : '200px';
                 linkListDiv.style.cssText = `max-height:${linkListMax}; overflow-y:auto; background:#f8f9fa; padding:8px; border-radius:3px;`;
                 everyLink.forEach(link => {
                     const lineDiv = document.createElement('div');
