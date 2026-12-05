@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.43
+// @version      15.44
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -365,6 +365,10 @@
         /* 帖子卡片 */
         table.custom-grid-mode > tbody[id^="normalthread_"] {
             display: block;
+            /* 只渲染视口附近的卡片：100 张卡片一次性从 table 布局切成 flex 布局要 400ms+，
+               加了这条之后屏幕外的卡片浏览器直接跳过，重排成本降一个量级 */
+            content-visibility: auto;
+            contain-intrinsic-size: auto 320px;
             flex: 0 0 calc((100% - (var(--custom-cols, 3) - 1) * 10px) / var(--custom-cols, 3));
             max-width: calc((100% - (var(--custom-cols, 3) - 1) * 10px) / var(--custom-cols, 3));
             box-sizing: border-box;
@@ -3184,6 +3188,10 @@
     const wrapRanklistRows = () => {
         const table = document.querySelector('div.tl table');
         if (!table || table.id === 'threadlisttableid') return 0;
+        // 关键：100 行要插 100 个 tbody、搬 100 个 tr。不隐藏的话每次插入都触发一次布局，
+        // 实测这一步单独就吃掉 375ms（日志里 789ms 时刻那条，卡片数还是 0）
+        const _prevDisplay = table.style.display;
+        table.style.display = 'none';
         const rows = Array.from(table.querySelectorAll('tr')).filter(tr =>
             !tr.classList.contains('th') && tr.querySelector('th a[href*="viewthread"]')
         );
@@ -3212,6 +3220,7 @@
             tb.appendChild(tr);
             n++;
         });
+        table.style.display = _prevDisplay;
         return n;
     };
     const _tWrap0 = performance.now();
