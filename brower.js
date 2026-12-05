@@ -997,12 +997,64 @@
         }
     };
 
+    // ---- 本地日志服务（推荐）：双击桌面「启动日志服务.bat」，由它创建并追加桌面文件 ----
+    const LOG_SERVER = 'http://127.0.0.1:9527';
+    let _logSrvOk = false;
+    const _logSrvBuf = [];
+    let _logSrvTimer = 0;
+
+    const _postLogSrv = (text) => {
+        try {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: LOG_SERVER + '/log',
+                data: text,
+                headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+                timeout: 4000,
+                onerror: () => { _logSrvOk = false; },
+                ontimeout: () => { _logSrvOk = false; }
+            });
+        } catch (e) { _logSrvOk = false; }
+    };
+
+    const _flushLogSrv = () => {
+        if (!_logSrvOk || _logSrvBuf.length === 0) return;
+        _postLogSrv(_logSrvBuf.splice(0, _logSrvBuf.length).join('\n') + '\n');
+    };
+
+    const probeLogServer = () => new Promise((res) => {
+        try {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: LOG_SERVER + '/ping',
+                timeout: 1200,
+                onload: (r) => { _logSrvOk = (r && r.status === 200); res(_logSrvOk); },
+                onerror: () => { _logSrvOk = false; res(false); },
+                ontimeout: () => { _logSrvOk = false; res(false); }
+            });
+        } catch (e) { _logSrvOk = false; res(false); }
+    });
+
     const logToFile = (text) => {
-        if (!_logFileHandle) return;
         const t = new Date().toTimeString().slice(0, 8);
-        String(text == null ? '' : text).split('\n').forEach(line => {
-            _logFileBuf.push('[' + t + '] ' + line);
-        });
+        const lines = String(text == null ? '' : text).split('\n')
+            .filter(l => l.trim().length > 0)
+            .map(l => '[' + t + '] ' + l)
+            .join('\n');
+        if (!lines) return;
+
+        // 优先走本地服务（不需要选文件、不占主线程）
+        if (_logSrvOk) {
+            _logSrvBuf.push(lines);
+            if (_logSrvBuf.length > 4000) _logSrvBuf.splice(0, _logSrvBuf.length - 4000);
+            if (_logSrvTimer) return;
+            _logSrvTimer = setTimeout(() => { _logSrvTimer = 0; _flushLogSrv(); }, 500);
+            return;
+        }
+
+        // 退路：File System Access 选的句柄
+        if (!_logFileHandle) return;
+        _logFileBuf.push(lines);
         if (_logFileBuf.length > 4000) _logFileBuf.splice(0, _logFileBuf.length - 4000);
         if (_logFileTimer) return;
         _logFileTimer = setTimeout(() => { _logFileTimer = 0; _flushLogFile(); }, 500);
@@ -1010,7 +1062,7 @@
 
     // 性能打点：只进文件，不弹气泡（免得刷屏）
     const perfMark = (label, extra) => {
-        if (!_logFileHandle) return;
+        if (!_logSrvOk && !_logFileHandle) return;
         logToFile('[PERF] ' + label + (extra ? ' ' + extra : '') + ' @' + Math.round(performance.now()) + 'ms');
     };
 
@@ -2823,6 +2875,11 @@
     applyImageHeightVar();
     // 上次选过日志文件的话，尽量接着写（权限还在就直接续写）
     try { restoreLogFile(); } catch (e) {}
+    // 优先探测本地日志服务；没开就每 20 秒重试一次（开了之后无需刷新页面）
+    probeLogServer().then(ok => {
+        if (ok) logToFile('===== 已连接日志服务 ' + new Date().toLocaleString() + ' =====');
+        setInterval(() => { if (!_logSrvOk) probeLogServer(); }, 20000);
+    });
     const setStickyTitleFont = (px) => {
         STATE.stickyTitleFont = Math.max(14, Math.min(30, px));
         saveState('custom_sticky_title_font', STATE.stickyTitleFont);
@@ -4698,45 +4755,76 @@
     logBubbleRow.appendChild(logBubbleSwitch);
     settingsPanel.appendChild(logBubbleRow);
 
-    // 日志写入本地文件（卡顿时控制台打不开，也能事后把文件发我）
+    // 日志写入桌面文件：优先走本地日志服务（双击桌面「启动日志服务.bat」即可，无需选文件）
     const logFileRow = document.createElement('div');
     logFileRow.style.cssText = 'display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding-bottom:10px; border-bottom:1px dashed #ccc;';
     const logFileLabel = document.createElement('span');
     logFileLabel.style.cssText = 'font-size:13px; font-weight:bold; color:#333; flex:1 1 100%;';
-    logFileLabel.innerText = '📝 日志写入本地文件（卡顿后直接看文件）';
+    logFileLabel.innerText = '📝 日志写入桌面 userscript-log.txt';
     const logFileStatusEl = document.createElement('span');
-    logFileStatusEl.style.cssText = 'font-size:11px; color:#888; flex:1 1 100%;';
+    logFileStatusEl.style.cssText = 'font-size:11px; color:#888; flex:1 1 100%; line-height:1.5;';
     const refreshLogFileStatus = () => {
-        if (_logFileHandle) {
-            logFileStatusEl.innerText = '当前：' + _logFileHandle.name + (_logFileStatus ? '（' + _logFileStatus + '）' : '');
+        if (_logSrvOk) {
+            logFileStatusEl.innerText = '🟢 已连接日志服务（127.0.0.1:9527），日志实时追加到桌面 userscript-log.txt';
+            logFileStatusEl.style.color = '#1a7f37';
+        } else if (_logFileHandle) {
+            logFileStatusEl.innerText = '🟡 使用已选文件：' + _logFileHandle.name + (_logFileStatus ? '（' + _logFileStatus + '）' : '');
+            logFileStatusEl.style.color = '#9a6700';
         } else {
-            logFileStatusEl.innerText = '未开启（点右边选一个桌面文件，之后一直往里追加）';
+            logFileStatusEl.innerText = '🔴 未连接。双击桌面「启动日志服务.bat」，然后点右边「重新连接」';
+            logFileStatusEl.style.color = '#c62828';
         }
+    };
+    const logFileReconnectBtn = document.createElement('button');
+    logFileReconnectBtn.type = 'button';
+    logFileReconnectBtn.innerText = '重新连接';
+    logFileReconnectBtn.style.cssText = 'font-size:11px; padding:3px 8px; cursor:pointer; background:#0d6efd; color:#fff; border:none; border-radius:3px;';
+    logFileReconnectBtn.onclick = async () => {
+        logFileReconnectBtn.disabled = true;
+        logFileReconnectBtn.innerText = '连接中...';
+        const ok = await probeLogServer();
+        if (ok) {
+            logToFile('===== 手动连接日志服务 ' + new Date().toLocaleString() + ' =====');
+            showToast('✅ 已连接日志服务', 'success');
+        } else {
+            showToast('连不上 127.0.0.1:9527，请先双击桌面「启动日志服务.bat」', 'error');
+        }
+        logFileReconnectBtn.disabled = false;
+        logFileReconnectBtn.innerText = '重新连接';
+        refreshLogFileStatus();
     };
     const logFilePickBtn = document.createElement('button');
     logFilePickBtn.type = 'button';
-    logFilePickBtn.innerText = '选择文件';
-    logFilePickBtn.style.cssText = 'font-size:11px; padding:3px 8px; cursor:pointer; background:#0d6efd; color:#fff; border:none; border-radius:3px;';
+    logFilePickBtn.innerText = '选择文件(备选)';
+    logFilePickBtn.title = '不想跑日志服务时，可以手动选一个文件持续写入';
+    logFilePickBtn.style.cssText = 'font-size:11px; padding:3px 8px; cursor:pointer; background:#6c757d; color:#fff; border:none; border-radius:3px;';
     logFilePickBtn.onclick = async () => {
-        const ok = await pickLogFile();
-        if (ok) { logFilePickBtn.innerText = '更换文件'; }
+        try {
+            const ok = await pickLogFile();
+            if (ok) showToast('✅ 已开始写入所选文件', 'success');
+        } catch (e) {
+            showToast('选择文件失败：' + (e && e.message ? e.message : e), 'error');
+        }
         refreshLogFileStatus();
     };
     const logFileStopBtn = document.createElement('button');
     logFileStopBtn.type = 'button';
-    logFileStopBtn.innerText = '停止';
-    logFileStopBtn.style.cssText = 'font-size:11px; padding:3px 8px; cursor:pointer; background:#6c757d; color:#fff; border:none; border-radius:3px;';
+    logFileStopBtn.innerText = '断开';
+    logFileStopBtn.style.cssText = 'font-size:11px; padding:3px 8px; cursor:pointer; background:#adb5bd; color:#fff; border:none; border-radius:3px;';
     logFileStopBtn.onclick = async () => {
+        _logSrvOk = false;
         await stopLogFile();
-        logFilePickBtn.innerText = '选择文件';
         refreshLogFileStatus();
     };
     logFileRow.appendChild(logFileLabel);
     logFileRow.appendChild(logFileStatusEl);
+    logFileRow.appendChild(logFileReconnectBtn);
     logFileRow.appendChild(logFilePickBtn);
     logFileRow.appendChild(logFileStopBtn);
     settingsPanel.appendChild(logFileRow);
     refreshLogFileStatus();
+    // 面板打开时刷新一下状态（服务可能刚启动）
+    setInterval(refreshLogFileStatus, 3000);
 
     // 隐藏记录管理（放在设置面板中，避免误触）
     const hiddenTidsManageWrap = document.createElement('div');
