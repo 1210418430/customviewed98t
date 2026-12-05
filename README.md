@@ -4,7 +4,7 @@
 
 ## 版本
 
-当前版本：**v15.40**
+当前版本：**v15.41**
 
 ## 安装与更新
 
@@ -65,6 +65,7 @@ README.md          — 本文件
 | `custom_auto_load` | `false` | 无缝翻页开关 |
 | `custom_auto_extract` | `true` | 启动时自动全选并提取 |
 | `custom_log_bubble` | `true` | 日志气泡开关（console / 面板日志弹到页面） |
+| —（IndexedDB） | — | 日志文件句柄，存在 `custom_userscript_log` 库 |
 | `custom_image_count` | `2` | 提取图片数量（1-10） |
 | `custom_image_size` | `120px` | 图片显示高度 |
 | `custom_concurrent_enabled` | `false` | 并发加载开关 |
@@ -122,6 +123,31 @@ README.md          — 本文件
 - Tampermonkey 扩展
 
 ## 变更日志
+
+### v15.41
+> 日志直接写本地文件（卡顿时控制台打不开也能事后看）+ 两处滚动开销
+
+**日志落盘**
+
+- 设置 →「📝 日志写入本地文件」→ 点「选择文件」，选桌面上的一个 txt 即可
+- 之后所有日志（console、115 面板、性能打点、长任务）都**追加**进这个文件，写入异步、不占主线程
+- 文件句柄存在 IndexedDB，刷新后自动续写（浏览器要求重新授权时，再点一次「选择文件」即可）
+- 日志开头会记 URL / UA / 卡片数，方便区分不同页面
+- 卡顿发生时主线程被占，气泡渲染不出来、控制台也打不开 —— 但日志已经在文件里了
+
+**性能打点（写进日志文件，不弹气泡）**
+
+- `wrapRanklistRows`：包了多少行、耗时
+- `initNodes`：卡片数、同步还是队列模式、耗时
+- `flushQueue`：每批处理几个、剩余队列、耗时
+- `applyListColumns`：单列/多列、列数、耗时
+- 长任务阈值从 300ms 降到 **100ms** 记文件（≥300ms 仍会 console.warn + 气泡），
+  这样能看到完整的卡顿时间线
+
+**顺手去掉两处滚动开销**
+
+- 面板是 `position:fixed`，滚动不会改变它的位置 → 移除 `scroll` 监听（原来每次滚动都要 100ms 后读一次 rect）
+- 滚动小球显隐：页面高度只在 DOM 变化时变，`MutationObserver` 已覆盖 → 移除 `scroll` 监听（原来滚动后要读一次 `scrollHeight`，强制全页布局）
 
 ### v15.40
 > 单列模式也吸顶；图片改流式排版，一行铺满

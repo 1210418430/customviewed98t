@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.40
+// @version      15.41
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -184,9 +184,17 @@
         if (window.PerformanceObserver) {
             new PerformanceObserver((list) => {
                 list.getEntries().forEach(en => {
+                    if (en.duration >= 100 && en.duration < 300) {
+                        // 中等长任务不打扰用户，但写进日志文件，事后能看完整时间线
+                        logToFile('[LONG] ' + Math.round(en.duration) + 'ms @' + Math.round(en.startTime) + 'ms');
+                    }
                     if (en.duration >= 300) {
                         console.warn('[卡顿自检] 主线程被占用 ' + Math.round(en.duration) + 'ms（' +
-                            Math.round(en.startTime) + 'ms 时刻）。若此时正好卡住，请截图这行。');
+                            Math.round(en.startTime) + 'ms 时刻）。卡片=' +
+                            document.querySelectorAll('tbody[id^="normalthread_"]').length +
+                            ' 已处理=' + document.querySelectorAll('tbody[data-custom-processed]').length +
+                            ' 队列=' + (typeof _nodeQueue !== 'undefined' ? _nodeQueue.length : '?') +
+                            '。若此时正好卡住，请截图这行。');
                     }
                 });
             }).observe({ entryTypes: ['longtask'] });
@@ -935,7 +943,129 @@
         step();
     };
 
+    // ================= 日志落盘：直接写本地文件（卡顿时控制台打不开也能事后看） =================
+    // 用 File System Access API：用户选一次桌面文件，之后持续追加；句柄存 IndexedDB，刷新后尽量复用。
+    // 写入是异步的，不占主线程；写失败只记录状态，绝不影响页面。
+    let _logFileHandle = null;
+    const _logFileBuf = [];
+    let _logFileTimer = 0;
+    let _logFileSize = 0;
+    let _logFileStatus = '';
+
+    const _logDb = () => new Promise((res, rej) => {
+        const req = indexedDB.open('custom_userscript_log', 1);
+        req.onupgradeneeded = () => { try { req.result.createObjectStore('kv'); } catch (e) {} };
+        req.onsuccess = () => res(req.result);
+        req.onerror = () => rej(req.error);
+    });
+    const _logDbGet = async (k) => {
+        try {
+            const db = await _logDb();
+            return await new Promise((res, rej) => {
+                const r = db.transaction('kv', 'readonly').objectStore('kv').get(k);
+                r.onsuccess = () => res(r.result);
+                r.onerror = () => rej(r.error);
+            });
+        } catch (e) { return null; }
+    };
+    const _logDbSet = async (k, v) => {
+        try {
+            const db = await _logDb();
+            return await new Promise((res, rej) => {
+                const r = db.transaction('kv', 'readwrite').objectStore('kv').put(v, k);
+                r.onsuccess = () => res(true);
+                r.onerror = () => rej(r.error);
+            });
+        } catch (e) { return false; }
+    };
+
+    const _flushLogFile = async () => {
+        if (!_logFileHandle || _logFileBuf.length === 0) return;
+        const text = _logFileBuf.splice(0, _logFileBuf.length).join('\n') + '\n';
+        try {
+            let perm = await _logFileHandle.queryPermission({ mode: 'readwrite' });
+            if (perm !== 'granted') perm = await _logFileHandle.requestPermission({ mode: 'readwrite' });
+            if (perm !== 'granted') { _logFileStatus = '需要授权'; return; }
+            const w = await _logFileHandle.createWritable({ keepExistingData: true });
+            await w.seek(_logFileSize);
+            await w.write(text);
+            await w.close();
+            _logFileSize += new Blob([text]).size;
+            _logFileStatus = '写入中';
+        } catch (e) {
+            _logFileStatus = '写入失败：' + (e && e.message ? e.message : e);
+        }
+    };
+
+    const logToFile = (text) => {
+        if (!_logFileHandle) return;
+        const t = new Date().toTimeString().slice(0, 8);
+        String(text == null ? '' : text).split('\n').forEach(line => {
+            _logFileBuf.push('[' + t + '] ' + line);
+        });
+        if (_logFileBuf.length > 4000) _logFileBuf.splice(0, _logFileBuf.length - 4000);
+        if (_logFileTimer) return;
+        _logFileTimer = setTimeout(() => { _logFileTimer = 0; _flushLogFile(); }, 500);
+    };
+
+    // 性能打点：只进文件，不弹气泡（免得刷屏）
+    const perfMark = (label, extra) => {
+        if (!_logFileHandle) return;
+        logToFile('[PERF] ' + label + (extra ? ' ' + extra : '') + ' @' + Math.round(performance.now()) + 'ms');
+    };
+
+    const pickLogFile = async () => {
+        if (!window.showSaveFilePicker) {
+            showToast('当前浏览器不支持写本地文件，请用 Chrome / Edge', 'error');
+            return false;
+        }
+        try {
+            const handle = await window.showSaveFilePicker({
+                suggestedName: 'userscript-log.txt',
+                startIn: 'desktop',
+                types: [{ description: '日志文件', accept: { 'text/plain': ['.txt', '.log'] } }]
+            });
+            _logFileHandle = handle;
+            _logFileSize = 0;
+            try { _logFileSize = (await handle.getFile()).size; } catch (e) {}
+            await _logDbSet('logFile', handle);
+            logToFile('===== 日志开始 ' + new Date().toLocaleString() + ' =====');
+            logToFile('URL: ' + location.href);
+            logToFile('UA: ' + navigator.userAgent);
+            logToFile('cards: ' + document.querySelectorAll('tbody[id^="normalthread_"]').length);
+            showToast('✅ 日志已写入：' + handle.name, 'success');
+            return true;
+        } catch (e) {
+            return false;
+        }
+    };
+
+    const stopLogFile = async () => {
+        await _flushLogFile();
+        _logFileHandle = null;
+        _logFileStatus = '';
+        await _logDbSet('logFile', null);
+        showToast('已停止写日志文件', 'info');
+    };
+
+    const restoreLogFile = async () => {
+        try {
+            const h = await _logDbGet('logFile');
+            if (!h) return;
+            const perm = await h.queryPermission({ mode: 'readwrite' });
+            _logFileHandle = h;
+            try { _logFileSize = (await h.getFile()).size; } catch (e) {}
+            if (perm === 'granted') {
+                logToFile('===== 日志继续 ' + new Date().toLocaleString() + ' =====');
+            } else {
+                _logFileStatus = '需要授权';
+            }
+        } catch (e) {}
+    };
+
     const pushLogBubble = (text, level = 'log') => {
+        // 不管气泡开没开，都往日志文件里写一份
+        logToFile((level === 'panel' ? '' : '[' + level + '] ') + String(text == null ? '' : text));
         if (!STATE.logBubble) return;
         let t = String(text == null ? '' : text).replace(/[ \t]+/g, ' ').trim();
         if (!t) return;
@@ -2691,6 +2821,8 @@
         document.documentElement.style.setProperty('--custom-img-h', /^\d+(\.\d+)?$/.test(v) ? v + 'px' : v);
     };
     applyImageHeightVar();
+    // 上次选过日志文件的话，尽量接着写（权限还在就直接续写）
+    try { restoreLogFile(); } catch (e) {}
     const setStickyTitleFont = (px) => {
         STATE.stickyTitleFont = Math.max(14, Math.min(30, px));
         saveState('custom_sticky_title_font', STATE.stickyTitleFont);
@@ -2963,6 +3095,7 @@
             n++;
             try { processThreadNode(tb); } catch (err) { console.error('[自定义] 处理卡片失败', err); }
         }
+        if (n > 0) perfMark('flushQueue', 'batch=' + n + ' left=' + _nodeQueue.length + ' cost=' + Math.round(performance.now() - t0) + 'ms');
         if (_nodeQueue.length) _nodeQueueRaf = _queueTick(_flushNodeQueue);
     };
     const scheduleThreadNode = (tb) => {
@@ -3011,9 +3144,14 @@
         });
         return n;
     };
-    const _ranklistWrapped = wrapRanklistRows() > 0;
+    const _tWrap0 = performance.now();
+    const _wrapN = wrapRanklistRows();
+    const _ranklistWrapped = _wrapN > 0;
+    perfMark('wrapRanklistRows', 'rows=' + _wrapN + ' cost=' + Math.round(performance.now() - _tWrap0) + 'ms');
 
+    const _tInit0 = performance.now();
     const _initNodes = Array.from(document.querySelectorAll('tbody[id^="normalthread_"]'));
+    perfMark('initNodes', 'cards=' + _initNodes.length + ' mode=' + (_initNodes.length <= 40 ? 'sync' : 'queue') + ' cost=' + Math.round(performance.now() - _tInit0) + 'ms');
     if (_initNodes.length <= 40) {
         // 首屏卡片不多时直接同步处理，避免样式晚一帧闪一下
         _initNodes.forEach(processThreadNode);
@@ -3356,6 +3494,7 @@
 
     // 列表页多列布局：给容器加 class 并写入列数变量
     const applyListColumns = () => {
+        const _tCols0 = performance.now();
         const table = threadListContainer;
         // 搜索页没有 tbody 表格，改走 sLst 卡片布局
         if (!table || table.tagName !== 'TABLE') {
@@ -3372,6 +3511,7 @@
             // 单列同样要吸顶：设吸顶偏移 + 解开阻断 sticky 的 overflow
             table.classList.toggle('custom-no-sticky', !STATE.stickyHeadEnabled);
             applyStickyFix(table);
+            perfMark('applyListColumns', 'single cost=' + Math.round(performance.now() - _tCols0) + 'ms');
             return;
         }
         const oldColgroup = table.querySelector('colgroup[data-custom-colgroup]');
@@ -3382,6 +3522,7 @@
         table.classList.toggle('custom-no-sticky', !STATE.stickyHeadEnabled);
         // 解开阻断 sticky 的 overflow:hidden（表格本身 + 外层包裹层 + 每张卡片的标题容器）
         applyStickyFix(table);
+        perfMark('applyListColumns', 'multi cols=' + cols + ' cost=' + Math.round(performance.now() - _tCols0) + 'ms');
     };
 
     // 修复表格列宽：插入 <colgroup> 避免第一页全部隐藏时 table-layout:fixed 列宽塌缩
@@ -4556,6 +4697,46 @@
     logBubbleRow.appendChild(logBubbleLabel);
     logBubbleRow.appendChild(logBubbleSwitch);
     settingsPanel.appendChild(logBubbleRow);
+
+    // 日志写入本地文件（卡顿时控制台打不开，也能事后把文件发我）
+    const logFileRow = document.createElement('div');
+    logFileRow.style.cssText = 'display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding-bottom:10px; border-bottom:1px dashed #ccc;';
+    const logFileLabel = document.createElement('span');
+    logFileLabel.style.cssText = 'font-size:13px; font-weight:bold; color:#333; flex:1 1 100%;';
+    logFileLabel.innerText = '📝 日志写入本地文件（卡顿后直接看文件）';
+    const logFileStatusEl = document.createElement('span');
+    logFileStatusEl.style.cssText = 'font-size:11px; color:#888; flex:1 1 100%;';
+    const refreshLogFileStatus = () => {
+        if (_logFileHandle) {
+            logFileStatusEl.innerText = '当前：' + _logFileHandle.name + (_logFileStatus ? '（' + _logFileStatus + '）' : '');
+        } else {
+            logFileStatusEl.innerText = '未开启（点右边选一个桌面文件，之后一直往里追加）';
+        }
+    };
+    const logFilePickBtn = document.createElement('button');
+    logFilePickBtn.type = 'button';
+    logFilePickBtn.innerText = '选择文件';
+    logFilePickBtn.style.cssText = 'font-size:11px; padding:3px 8px; cursor:pointer; background:#0d6efd; color:#fff; border:none; border-radius:3px;';
+    logFilePickBtn.onclick = async () => {
+        const ok = await pickLogFile();
+        if (ok) { logFilePickBtn.innerText = '更换文件'; }
+        refreshLogFileStatus();
+    };
+    const logFileStopBtn = document.createElement('button');
+    logFileStopBtn.type = 'button';
+    logFileStopBtn.innerText = '停止';
+    logFileStopBtn.style.cssText = 'font-size:11px; padding:3px 8px; cursor:pointer; background:#6c757d; color:#fff; border:none; border-radius:3px;';
+    logFileStopBtn.onclick = async () => {
+        await stopLogFile();
+        logFilePickBtn.innerText = '选择文件';
+        refreshLogFileStatus();
+    };
+    logFileRow.appendChild(logFileLabel);
+    logFileRow.appendChild(logFileStatusEl);
+    logFileRow.appendChild(logFilePickBtn);
+    logFileRow.appendChild(logFileStopBtn);
+    settingsPanel.appendChild(logFileRow);
+    refreshLogFileStatus();
 
     // 隐藏记录管理（放在设置面板中，避免误触）
     const hiddenTidsManageWrap = document.createElement('div');
@@ -7941,7 +8122,7 @@
         // 监听 DOM 变化 + 滚动（多页加载后页面变长）
         const _obs = new MutationObserver(_checkVisibility);
         _obs.observe(document.body, { childList: true, subtree: true });
-        window.addEventListener('scroll', _checkVisibility, { passive: true });
+        // 滚动不会改变页面高度，MutationObserver 已经覆盖内容变化，这里不再监听 scroll
         _updateDisplay();
         return b;
     })();
@@ -8042,7 +8223,7 @@
     updateMinBtnPos();
     new MutationObserver(updateMinBtnPosSoon).observe(panel, { attributes: true, childList: true, subtree: true });
     window.addEventListener('resize', updateMinBtnPosSoon);
-    window.addEventListener('scroll', updateMinBtnPosSoon, { passive: true });
+    // 面板是 position:fixed，滚动不会改变它的位置，不需要跟着滚动重算（省掉每次滚动的强制布局）
 
     // ================= 启动时应用面板默认状态 =================
     if (STATE.panelStartMinimized) {
