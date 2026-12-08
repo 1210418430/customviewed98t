@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.45
+// @version      15.46
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -32,6 +32,10 @@
     // 整段脚本同步启动的起点（卡顿归因用：判断长任务是不是落在本脚本的启动代码里）
     const _tBoot0 = performance.now();
     let _tBootEnd = 0;                          // 脚本末尾写入
+    // 启动分段打点：真实页面里「脚本同步启动」实测 350~570ms，夹具上只有 60~90ms，
+    // 分成几段记下各自耗时，才能知道时间花在哪一段
+    const _bootMarks = [];
+    const bootMark = (label) => { _bootMarks.push(label + '=' + Math.round(performance.now() - _tBoot0)); };
 
     if (!document.body) return;
 
@@ -118,6 +122,7 @@
     // 吸顶区标题字号范围 14~30px
     STATE.stickyTitleFont = Math.max(14, Math.min(30, parseInt(STATE.stickyTitleFont, 10) || 18));
     STATE.tempUnhiddenSet = new Set(); // 会话级临时解除隐藏，刷新后恢复
+    bootMark('读取设置');
 
     // ================= 书签操作 =================
     const addBookmark = (tid, title, url, type) => {
@@ -812,10 +817,12 @@
             margin-top: 3px;
         }
     `);
+    bootMark('样式表+隐藏记录清理');
 
     const tooltip = document.createElement('div');
     tooltip.id = 'custom-hover-tooltip';
     document.body.appendChild(tooltip);
+    bootMark('悬浮预览');
 
     // ================= 番号识别 + 搜索（划词弹窗 / 吸顶搜索条共用） =================
     // 从一段文本里提取「字母-数字」番号（JUQ-123 / SISS-123 / FC2-PPV-1234567）
@@ -1073,7 +1080,7 @@
     //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
     //   ② 帧末尾有多少时间花在样式重算 + 布局上
     // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
-    const SCRIPT_VERSION = '15.45';
+    const SCRIPT_VERSION = '15.46';
     const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
     const _spanStart = (label) => ({ label, t0: performance.now() });
     const _spanEnd = (s) => {
@@ -1412,13 +1419,45 @@
         }
     };
 
+    // 只解析首楼：排行榜/一键提取取回来的都是整帖 HTML，热门帖动辄几百楼、几 MB，
+    // 整页 DOMParser 一次就是几百毫秒（实测排行榜上单次 397ms，100 个帖子连续做，页面全程点不动）。
+    // 需要的东西全在首楼里，所以先用正则找到第一个 id="post_数字" 到第二个之间的片段，
+    // 只把这几 KB 交给 DOMParser；找不到片段或片段里解析不出首楼时，退回整页解析。
+    const _parseThreadDoc = (html) => {
+        const t0 = performance.now();
+        let doc = null, fragBytes = 0;
+        const re = /id=["']post_\d+["']/g;
+        const m1 = re.exec(html);
+        if (m1) {
+            const m2 = re.exec(html);
+            const start = Math.max(0, m1.index - 200);
+            const end = m2 ? m2.index : Math.min(html.length, m1.index + 2000000);
+            const frag = html.slice(start, end);
+            const d = new DOMParser().parseFromString(frag, 'text/html');
+            // 片段里得能认出首楼正文（.t_f）才算切对了，否则退回整页解析
+            if (d.querySelector('div[id^="post_"] .t_f') || d.querySelector('div[id^="post_"] .pcb')) { doc = d; fragBytes = frag.length; }
+        }
+        const sliced = !!doc;
+        if (!doc) doc = new DOMParser().parseFromString(html, 'text/html');
+        _parseStats.n++;
+        _parseStats.rawKB += html.length >> 10;
+        _parseStats.fragKB += (sliced ? fragBytes : html.length) >> 10;
+        _parseStats.ms += performance.now() - t0;
+        _parseStats.failed += sliced ? 0 : 1;
+        if (_parseStats.n % 20 === 0) {
+            perfMark('解析帖子', '已解析 ' + _parseStats.n + ' 帖：原文合计 ' + _parseStats.rawKB + 'KB，实际解析 ' + _parseStats.fragKB +
+                'KB，解析累计 ' + Math.round(_parseStats.ms) + 'ms（退回整页 ' + _parseStats.failed + ' 次）');
+        }
+        return { doc, sliced };
+    };
+    const _parseStats = { n: 0, rawKB: 0, fragKB: 0, ms: 0, failed: 0 };
     const _fetchThreadDataRaw = async (url) => {
         if (STATE.threadCache[url]) return STATE.threadCache[url];
         try {
             const response = await fetch(url);
             const html = await response.text();
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-            const firstPost = doc.querySelector('#postlist > div[id^="post_"]');
+            const { doc, sliced } = _parseThreadDoc(html);
+            const firstPost = doc.querySelector(sliced ? 'div[id^="post_"]' : '#postlist > div[id^="post_"]');
 
             let data = { images: [], allImages: [], magnets: [], ed2ks: [], torrents: [], txts: [], archives: [], locked: null };
             if (firstPost) {
@@ -3006,7 +3045,8 @@
     try { restoreLogFile(); } catch (e) {}
     // 优先探测本地日志服务；没开就每 20 秒重试一次（开了之后无需刷新页面）
     probeLogServer().then(ok => {
-        if (ok) logToFile('===== v' + SCRIPT_VERSION + ' 已连接日志服务 ' + new Date().toLocaleString() + ' =====\n页面: ' + _pageTag() + ' | 卡顿归因: ' + _attrMode);
+        if (ok) logToFile('===== v' + SCRIPT_VERSION + ' 已连接日志服务 ' + new Date().toLocaleString() + ' =====\n页面: ' + _pageTag() + ' | 卡顿归因: ' + _attrMode +
+            '\n启动分段(脚本启动后第几毫秒): ' + _bootMarks.join(' ') + ' | 同步启动合计 ' + Math.round(_tBootEnd - _tBoot0) + 'ms');
         setInterval(() => { if (!_logSrvOk) probeLogServer(); }, 20000);
     });
     const setStickyTitleFont = (px) => {
@@ -3356,6 +3396,7 @@
     const _wrapN = wrapRanklistRows();
     _spanEnd(_sp);
     const _ranklistWrapped = _wrapN > 0;
+    bootMark('包表格');
     perfMark('wrapRanklistRows', 'rows=' + _wrapN);
 
     _sp = _spanStart('initNodes');
@@ -3631,27 +3672,27 @@
             const info = document.createElement('div');
             info.style.cssText = 'font-size:12px; font-weight:bold; color:#495057; margin-bottom:6px;';
             const _fromTxt = Math.max(0, links.length - data.magnets.length - data.ed2ks.length - data.torrents.length);
-            info.innerText = `🔗 链接 (共 ${links.length} 条${_fromTxt > 0 ? `，TXT 里另有 ${_fromTxt} 条` : ''})`;
+            info.textContent = `🔗 链接 (共 ${links.length} 条${_fromTxt > 0 ? `，TXT 里另有 ${_fromTxt} 条` : ''})`;
             linkWrap.appendChild(info);
 
             const btnRow = document.createElement('div');
             btnRow.style.cssText = 'display:flex; gap:4px; flex-wrap:wrap; margin-bottom:6px;';
             const copyBtn = document.createElement('button');
             copyBtn.type = 'button';
-            copyBtn.innerText = '复制全部';
+            copyBtn.textContent = '复制全部';
             copyBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:4px 12px; background:#6c757d; color:#fff; border:none; border-radius:3px; font-weight:bold;';
             copyBtn.onclick = (ev) => {
                 ev.preventDefault(); ev.stopPropagation();
                 navigator.clipboard.writeText(links.join('\n')).then(() => {
-                    copyBtn.innerText = '已复制';
-                    setTimeout(() => { copyBtn.innerText = '复制全部'; }, 2000);
+                    copyBtn.textContent = '已复制';
+                    setTimeout(() => { copyBtn.textContent = '复制全部'; }, 2000);
                 });
             };
             btnRow.appendChild(copyBtn);
 
             const pushBtn = document.createElement('button');
             pushBtn.type = 'button';
-            pushBtn.innerText = '☁️ 一键推送全部';
+            pushBtn.textContent = '☁️ 一键推送全部';
             pushBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:4px 12px; background:#fd7e14; color:#fff; border:none; border-radius:3px; font-weight:bold;';
             pushBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); offline115PushLinks(links, pushBtn, { logTag: '搜索结果推送' }); };
             btnRow.appendChild(pushBtn);
@@ -3668,19 +3709,19 @@
                 const row = document.createElement('div');
                 row.style.cssText = 'display:flex; align-items:center; gap:4px; min-width:0;';
                 const span = document.createElement('span');
-                span.innerText = one;
+                span.textContent = one;
                 span.title = one;
                 span.style.cssText = 'flex:1 1 auto; min-width:0; font-size:11px; color:#666; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;';
                 row.appendChild(span);
                 const oneBtn = document.createElement('button');
                 oneBtn.type = 'button';
-                oneBtn.innerText = '复制';
+                oneBtn.textContent = '复制';
                 oneBtn.style.cssText = 'flex:0 0 auto; font-size:11px; padding:2px 6px; cursor:pointer; background:#e9ecef; border:1px solid #ced4da; border-radius:3px;';
                 oneBtn.onclick = (ev) => {
                     ev.preventDefault(); ev.stopPropagation();
                     navigator.clipboard.writeText(one).then(() => {
-                        oneBtn.innerText = '✓';
-                        setTimeout(() => { oneBtn.innerText = '复制'; }, 1500);
+                        oneBtn.textContent = '✓';
+                        setTimeout(() => { oneBtn.textContent = '复制'; }, 1500);
                     });
                 };
                 row.appendChild(oneBtn);
@@ -3694,7 +3735,7 @@
         if (data.locked) {
             const tip = document.createElement('div');
             tip.style.cssText = 'font-size:12px; color:#856404; background:#fffdf5; border:1px solid #ffc107; border-radius:4px; padding:6px 8px;';
-            tip.innerText = '🔒 ' + (data.locked.message || '部分内容需要回复/购买后才能查看');
+            tip.textContent = '🔒 ' + (data.locked.message || '部分内容需要回复/购买后才能查看');
             box.appendChild(tip);
         }
 
@@ -3788,6 +3829,8 @@
     try { reapplyFilters(); } catch (e) {}
     // 搜索页：把 li.pbw 变成卡片（多列 + 勾选 + 提取）
     initSearchPage();
+    bootMark('多列+搜索页');
+    // 面板与各个按钮区的搭建在后面，由脚本末尾的 bootMark('面板') 记
 
     // ================= 无缝翻页逻辑 =================
     const autoLoadNextPage = async () => {
@@ -5694,7 +5737,7 @@
 
     // ================= 单帖内容提取与渲染 =================
     // opts.forceAll: 忽略「单帖附件上限」，把剩下的附件也读完（卡片上的「继续读取」用它）
-    const extractSingleThread = async (cb, opts = {}) => {
+    const _extractSingleThreadRaw = async (cb, opts = {}) => {
         // 搜索页的卡片是 li.pbw，走单独的渲染逻辑
         const _searchCard = cb.closest('.custom-search-card');
         if (_searchCard) return extractSearchCard(cb, _searchCard);
@@ -5792,7 +5835,7 @@
                 moreBtn.style.cssText = 'align-self:flex-start; font-size:12px; padding:4px 12px; cursor:pointer; background:#f1f3f5; color:#495057; border:1px solid #ced4da; border-radius:4px; font-weight:bold;';
                 const _syncMoreBtn = () => {
                     const left = allImages.length - _shown;
-                    if (left > 0) moreBtn.innerText = `🖼 继续加载 ${Math.min(IMG_MORE_BATCH, left)} 张（还剩 ${left} 张）`;
+                    if (left > 0) moreBtn.textContent = `🖼 继续加载 ${Math.min(IMG_MORE_BATCH, left)} 张（还剩 ${left} 张）`;
                     else moreBtn.remove();
                 };
                 _syncMoreBtn();
@@ -5819,7 +5862,7 @@
             const priceTxt = data.locked.price || '';
             const buyersNum = (String(data.locked.buyers || '').match(/\d+/) || [])[0] || '';
             // 尽量短：卡片窄时少换行（完整文案放在 title 里）
-            info.innerText = '🔒 需付 ' + (priceTxt || '金币') + ' 才能浏览'
+            info.textContent = '🔒 需付 ' + (priceTxt || '金币') + ' 才能浏览'
                 + (buyersNum ? ' · 已购 ' + buyersNum + ' 人' : '');
             info.title = data.locked.fullText || info.innerText;
             buyBar.appendChild(info);
@@ -5836,7 +5879,7 @@
             if (data.locked.payUrl) {
                 const btnBuy = document.createElement('button');
                 btnBuy.type = 'button';
-                btnBuy.innerText = '💰 购买主题';
+                btnBuy.textContent = '💰 购买主题';
                 btnBuy.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); openPayWindow(data.locked.payUrl); };
                 btns.appendChild(btnBuy);
             }
@@ -5844,7 +5887,7 @@
                 const btnRec = document.createElement('button');
                 btnRec.type = 'button';
                 btnRec.className = 'custom-buy-record';
-                btnRec.innerText = '📋 记录';
+                btnRec.textContent = '📋 记录';
                 btnRec.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); openPayWindow(data.locked.recordUrl); };
                 btns.appendChild(btnRec);
             }
@@ -5860,7 +5903,7 @@
 
             const lockedMsg = document.createElement('div');
             lockedMsg.style.cssText = 'font-size:12px; color:#856404; margin-bottom:8px;';
-            lockedMsg.innerText = '🔒 ' + data.locked.message;
+            lockedMsg.textContent = '🔒 ' + data.locked.message;
             lockedWrap.appendChild(lockedMsg);
 
             // 吸顶模式下这一整排回复按钮跟着标题一起钉住，边滚边回复
@@ -5880,7 +5923,7 @@
             if (data.locked.replyUrl) {
                 const btnReply = document.createElement('button');
                 btnReply.type = 'button';
-                btnReply.innerText = _replyLabel('💬 新窗口回复', '💬 新窗口');
+                btnReply.textContent = _replyLabel('💬 新窗口回复', '💬 新窗口');
                 btnReply.title = '新窗口回复';
                 btnReply.style.cssText = _replyBtnStyle('#28a745');
                 btnReply.onclick = (e) => {
@@ -5892,7 +5935,7 @@
                 // 快速回复（论坛内置弹窗）
                 const btnQuickReply = document.createElement('button');
                 btnQuickReply.type = 'button';
-                btnQuickReply.innerText = _replyLabel('⚡ 快速回复', '⚡ 快速');
+                btnQuickReply.textContent = _replyLabel('⚡ 快速回复', '⚡ 快速');
                 btnQuickReply.title = '快速回复（论坛弹窗，手动提交）';
                 btnQuickReply.style.cssText = _replyBtnStyle('#17a2b8');
                 btnQuickReply.onclick = (e) => {
@@ -5923,7 +5966,7 @@
                                 ev.stopImmediatePropagation();
 
                                 const submitBtn = form.querySelector('#postsubmit');
-                                if (submitBtn) { submitBtn.disabled = true; submitBtn.querySelector('span').innerText = '回复中...'; }
+                                if (submitBtn) { submitBtn.disabled = true; submitBtn.querySelector('span').textContent = '回复中...'; }
 
                                 try {
                                     // 用 URLSearchParams 编码（与论坛原生一致）
@@ -5948,7 +5991,7 @@
                                     showToast('❌ 回复失败: ' + err.message, 'error');
                                 }
 
-                                if (submitBtn) { submitBtn.disabled = false; submitBtn.querySelector('span').innerText = '参与/回复主题'; }
+                                if (submitBtn) { submitBtn.disabled = false; submitBtn.querySelector('span').textContent = '参与/回复主题'; }
                                 return false;
                             }, true); // capture: true
                         };
@@ -5965,13 +6008,13 @@
                 const btnAutoReply = document.createElement('button');
                 btnAutoReply.type = 'button';
                 const _autoLabel = _replyLabel('🚀 一键回复', '🚀 一键');
-                btnAutoReply.innerText = _autoLabel;
+                btnAutoReply.textContent = _autoLabel;
                 btnAutoReply.title = '一键回复：自动填入固定文本并提交';
                 btnAutoReply.style.cssText = _replyBtnStyle('#e67e22');
                 btnAutoReply.onclick = (e) => {
                     e.preventDefault(); e.stopPropagation();
                     const replyText = STATE.quickReplyText || '谢谢楼主分享';
-                    btnAutoReply.innerText = stickyMount ? '发送中' : '发送中...';
+                    btnAutoReply.textContent = stickyMount ? '发送中' : '发送中...';
                     btnAutoReply.disabled = true;
 
                     if (typeof showWindow === 'function') {
@@ -5995,7 +6038,7 @@
                                 try { hideWindow('reply'); } catch(err) {}
                                 showToast('✅ 一键回复成功', 'success');
                                 btnRefresh.click();
-                                btnAutoReply.innerText = _autoLabel;
+                                btnAutoReply.textContent = _autoLabel;
                                 btnAutoReply.disabled = false;
                             };
 
@@ -6016,7 +6059,7 @@
                                 } catch (err) {
                                     showToast('❌ 回复失败: ' + err.message, 'error');
                                 }
-                                btnAutoReply.innerText = _autoLabel;
+                                btnAutoReply.textContent = _autoLabel;
                                 btnAutoReply.disabled = false;
                                 return false;
                             }, true);
@@ -6031,7 +6074,7 @@
                         setTimeout(interceptAutoReply, 600);
                     } else {
                         GM_openInTab(data.locked.replyUrl, { active: true, insert: true });
-                        btnAutoReply.innerText = _autoLabel;
+                        btnAutoReply.textContent = _autoLabel;
                         btnAutoReply.disabled = false;
                     }
                 };
@@ -6041,13 +6084,13 @@
             const btnRefresh = document.createElement('button');
             btnRefresh.type = 'button';
             const _refreshLabel = _replyLabel('🔄 已回复，刷新查看', '🔄 刷新');
-            btnRefresh.innerText = _refreshLabel;
+            btnRefresh.textContent = _refreshLabel;
             btnRefresh.title = '已回复，刷新查看';
             btnRefresh.style.cssText = _replyBtnStyle('#007bff');
             btnRefresh.onclick = async (e) => {
                 e.preventDefault(); e.stopPropagation();
                 if (btnRefresh.disabled) return;
-                btnRefresh.innerText = stickyMount ? '刷新中' : '正在刷新...';
+                btnRefresh.textContent = stickyMount ? '刷新中' : '正在刷新...';
                 btnRefresh.disabled = true;
                 try {
                     // 清除缓存
@@ -6059,7 +6102,7 @@
                 } catch (err) {
                     showToast('❌ 刷新失败: ' + err.message, 'error');
                 } finally {
-                    btnRefresh.innerText = _refreshLabel;
+                    btnRefresh.textContent = _refreshLabel;
                     btnRefresh.disabled = false;
                 }
             };
@@ -6128,7 +6171,7 @@
                     const rect = openThreadBtn.getBoundingClientRect();
                     const toast = document.createElement('div');
                     toast.style.cssText = `position:fixed; z-index:300001; background:#28a745; color:#fff; padding:10px 20px; border-radius:8px; font-size:18px; font-weight:bold; box-shadow:0 4px 12px rgba(0,0,0,0.3); transition:opacity 0.4s; pointer-events:none; left:${rect.left + rect.width/2}px; top:${rect.top - 50}px; transform:translate(-50%, 0); white-space:nowrap;`;
-                    toast.innerText = '✅ 已打开';
+                    toast.textContent = '✅ 已打开';
                     document.body.appendChild(toast);
                     setTimeout(() => { toast.style.opacity = '0'; }, 2000);
                     setTimeout(() => { toast.remove(); }, 2500);
@@ -6223,7 +6266,7 @@
                 linkHeader.style.cssText = 'display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; flex-wrap:wrap; gap:4px;';
                 const linkInfo = document.createElement('span');
                 linkInfo.style.cssText = 'font-size:12px; font-weight:bold; color:#495057;';
-                linkInfo.innerText = `🔗 链接 (${everyLink.length} 条：${data.magnets.length} 磁力 / ${data.ed2ks.length} ed2k / ${data.torrents.length} 种子${txtLinks.length > 0 ? ' / ' + txtLinks.length + ' TXT中' : ''})`;
+                linkInfo.textContent = `🔗 链接 (${everyLink.length} 条：${data.magnets.length} 磁力 / ${data.ed2ks.length} ed2k / ${data.torrents.length} 种子${txtLinks.length > 0 ? ' / ' + txtLinks.length + ' TXT中' : ''})`;
                 linkHeader.appendChild(linkInfo);
 
                 const linkBtnRow = document.createElement('div');
@@ -6231,13 +6274,13 @@
                 linkBtnRow.style.cssText = 'display:flex; gap:4px; flex-wrap:wrap;';
 
                 const linkCopyBtn = document.createElement('button');
-                linkCopyBtn.type = 'button'; linkCopyBtn.innerText = '复制全部';
+                linkCopyBtn.type = 'button'; linkCopyBtn.textContent = '复制全部';
                 linkCopyBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:4px 12px; background:#6c757d; color:#fff; border:none; border-radius:3px; font-weight:bold;';
-                linkCopyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(linkContent).then(() => { linkCopyBtn.innerText = '已复制'; setTimeout(() => linkCopyBtn.innerText = '复制全部', 2000); }); };
+                linkCopyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(linkContent).then(() => { linkCopyBtn.textContent = '已复制'; setTimeout(() => linkCopyBtn.textContent = '复制全部', 2000); }); };
                 linkBtnRow.appendChild(linkCopyBtn);
 
                 const pushAllBtn = document.createElement('button');
-                pushAllBtn.type = 'button'; pushAllBtn.innerText = '☁️ 一键推送全部';
+                pushAllBtn.type = 'button'; pushAllBtn.textContent = '☁️ 一键推送全部';
                 pushAllBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:4px 24px; background:#fd7e14; color:#fff; border:none; border-radius:3px; font-weight:bold;';
                 pushAllBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); pushLinksTo115(everyLink, pushAllBtn); };
                 linkBtnRow.appendChild(pushAllBtn);
@@ -6247,7 +6290,7 @@
 
                 // 按帖子标题新建文件夹并推送全部链接
                 const pushFolderBtn = document.createElement('button');
-                pushFolderBtn.type = 'button'; pushFolderBtn.innerText = '📁 按标题建文件夹推送';
+                pushFolderBtn.type = 'button'; pushFolderBtn.textContent = '📁 按标题建文件夹推送';
                 pushFolderBtn.title = '按帖子标题新建文件夹，并将全部链接推送到该文件夹';
                 pushFolderBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:4px 24px; background:#0d6efd; color:#fff; border:none; border-radius:3px; font-weight:bold;';
                 pushFolderBtn.onclick = (ev) => {
@@ -6276,17 +6319,17 @@
                     lineDiv.style.cssText = 'display:flex; align-items:center; gap:4px; padding:2px 0; border-bottom:1px solid #eee;';
                     const linkText = document.createElement('span');
                     linkText.style.cssText = 'flex:1; font-size:11px; word-break:break-all; font-family:monospace;';
-                    linkText.innerText = link;
+                    linkText.textContent = link;
                     lineDiv.appendChild(linkText);
 
                     const lineCopyBtn = document.createElement('button');
-                    lineCopyBtn.type = 'button'; lineCopyBtn.innerText = '复制';
+                    lineCopyBtn.type = 'button'; lineCopyBtn.textContent = '复制';
                     lineCopyBtn.style.cssText = 'font-size:11px; cursor:pointer; padding:2px 8px; background:#6c757d; color:#fff; border:none; border-radius:3px; flex-shrink:0; font-weight:bold;';
-                    lineCopyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(link).then(() => { lineCopyBtn.innerText = '已复制'; setTimeout(() => lineCopyBtn.innerText = '复制', 1500); }); };
+                    lineCopyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(link).then(() => { lineCopyBtn.textContent = '已复制'; setTimeout(() => lineCopyBtn.textContent = '复制', 1500); }); };
                     lineDiv.appendChild(lineCopyBtn);
 
                     const linePushBtn = document.createElement('button');
-                    linePushBtn.type = 'button'; linePushBtn.innerText = '☁️';
+                    linePushBtn.type = 'button'; linePushBtn.textContent = '☁️';
                      linePushBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:2px 16px; background:#fd7e14; color:#fff; border:none; border-radius:3px; flex-shrink:0; font-weight:bold;';
                     linePushBtn.title = '推送到115';
                     linePushBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); pushLinksTo115([link], linePushBtn); };
@@ -6301,9 +6344,9 @@
 
                 if (everyLink.length > 10) {
                     const linkToggle = document.createElement('button');
-                    linkToggle.type = 'button'; linkToggle.innerText = '展开全文';
+                    linkToggle.type = 'button'; linkToggle.textContent = '展开全文';
                     linkToggle.style.cssText = 'font-size:12px; margin-top:4px; cursor:pointer; padding:4px 12px; background:#e9ecef; border:1px solid #ccc; border-radius:3px; font-weight:bold;';
-                    linkToggle.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); if (linkListDiv.style.maxHeight === linkListMax) { linkListDiv.style.maxHeight = 'none'; linkToggle.innerText = '收起'; } else { linkListDiv.style.maxHeight = linkListMax; linkToggle.innerText = '展开全文'; } };
+                    linkToggle.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); if (linkListDiv.style.maxHeight === linkListMax) { linkListDiv.style.maxHeight = 'none'; linkToggle.textContent = '收起'; } else { linkListDiv.style.maxHeight = linkListMax; linkToggle.textContent = '展开全文'; } };
                     linkWrap.appendChild(linkToggle);
                 }
                 // 链接面板挂到吸顶区（跟着标题一起钉住），没有吸顶容器时退回原位置
@@ -6324,9 +6367,9 @@
                 txtHeader.innerHTML = `<span style="font-size:12px; font-weight:bold; color:#495057;">📄 TXT 内容 (${allTexts.length} 个文件)</span>`;
 
                 const copyBtn = document.createElement('button');
-                copyBtn.type = 'button'; copyBtn.innerText = '复制全文';
+                copyBtn.type = 'button'; copyBtn.textContent = '复制全文';
                 copyBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:4px 12px; background:#6c757d; color:#fff; border:none; border-radius:3px; font-weight:bold;';
-                copyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(mergedContent).then(() => { copyBtn.innerText = '已复制'; setTimeout(() => copyBtn.innerText = '复制全文', 2000); }); };
+                copyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(mergedContent).then(() => { copyBtn.textContent = '已复制'; setTimeout(() => copyBtn.textContent = '复制全文', 2000); }); };
                 txtHeader.appendChild(copyBtn);
                 txtWrap.appendChild(txtHeader);
 
@@ -6337,9 +6380,9 @@
 
                 if (mergedContent.length > 500) {
                     const toggleBtn = document.createElement('button');
-                    toggleBtn.type = 'button'; toggleBtn.innerText = '展开全文';
+                    toggleBtn.type = 'button'; toggleBtn.textContent = '展开全文';
                     toggleBtn.style.cssText = 'font-size:12px; margin-top:4px; cursor:pointer; padding:4px 12px; background:#e9ecef; border:1px solid #ccc; border-radius:3px; font-weight:bold;';
-                    toggleBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); if (pre.style.maxHeight === '200px') { pre.style.maxHeight = 'none'; toggleBtn.innerText = '收起'; } else { pre.style.maxHeight = '200px'; toggleBtn.innerText = '展开全文'; } };
+                    toggleBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); if (pre.style.maxHeight === '200px') { pre.style.maxHeight = 'none'; toggleBtn.textContent = '收起'; } else { pre.style.maxHeight = '200px'; toggleBtn.textContent = '展开全文'; } };
                     txtWrap.appendChild(toggleBtn);
                 }
                 resWrap.appendChild(txtWrap);
@@ -6353,15 +6396,15 @@
             const tip = document.createElement('div');
             tip.style.cssText = 'display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; color:#856404; background:#fffdf5; border:1px solid #ffe08a; border-radius:4px; padding:6px 8px;';
             const tipText = document.createElement('span');
-            tipText.innerText = `📎 还有 ${_skipped} 个附件没读（单帖上限 ${STATE.attachLimit}，可在设置里调大）`;
+            tipText.textContent = `📎 还有 ${_skipped} 个附件没读（单帖上限 ${STATE.attachLimit}，可在设置里调大）`;
             tip.appendChild(tipText);
             const moreBtn = document.createElement('button');
             moreBtn.type = 'button';
-            moreBtn.innerText = `继续读取这 ${_skipped} 个`;
+            moreBtn.textContent = `继续读取这 ${_skipped} 个`;
             moreBtn.style.cssText = 'flex:0 0 auto; cursor:pointer; font-size:12px; padding:3px 10px; background:#e6a700; color:#fff; border:none; border-radius:4px; font-weight:bold;';
             moreBtn.onclick = (ev) => {
                 ev.preventDefault(); ev.stopPropagation();
-                moreBtn.disabled = true; moreBtn.innerText = '读取中...';
+                moreBtn.disabled = true; moreBtn.textContent = '读取中...';
                 if (existingBox && existingBox.isConnected) existingBox.remove();
                 else if (box.isConnected) box.remove();
                 extractSingleThread(cb, { forceAll: true });
@@ -6387,11 +6430,16 @@
             restoreOldBox();
         }
     };
+    // 卡顿归因用：抓取之后的「把结果画到卡片上」整段记成一个执行段
+    const extractSingleThread = async (cb, opts) => {
+        const _sp = _spanStart('提取结果渲染到卡片');
+        try { return await _extractSingleThreadRaw(cb, opts); } finally { _spanEnd(_sp); }
+    };
 
     const btnExtract = createBtn('提取内容 (图/磁力/种子/txt/压缩包)', '#ffc107');
     btnExtract.style.color = '#333';
     btnExtract.onclick = async () => {
-        const cbs = [...document.querySelectorAll('.custom-thread-checkbox:checked')];
+        let cbs = [...document.querySelectorAll('.custom-thread-checkbox:checked')];
         if (cbs.length === 0) return alert('请先勾选帖子。');
 
         btnExtract.innerText = '正在提取...';
@@ -6411,9 +6459,20 @@
             }
         } else {
             // 顺序模式：逐条处理
+            if (cbs.length > 1) btnExtract.textContent = '提取中... (共 ' + cbs.length + ' 帖)';
+            // 帖子多时（排行榜一页 100 帖）先处理屏幕里看得见的卡片，用户不用等下面的；
+            // 每张处理完歇一小会儿，把主线程让给点击和滚动
+            if (cbs.length > 12) {
+                const _mid = window.innerHeight / 2;
+                const _dist = (cb) => {
+                    const r = cb.getBoundingClientRect();
+                    return r.height ? Math.abs(r.top + r.height / 2 - _mid) : 1e9;
+                };
+                cbs = cbs.map(cb => [cb, _dist(cb)]).sort((a, b) => a[1] - b[1]).map(p => p[0]);
+            }
             for (let i = 0; i < cbs.length; i++) {
-                btnExtract.innerText = `提取中... (${i + 1}/${cbs.length})`;
                 await extractSingleThread(cbs[i]);
+                if (cbs.length > 12 && i + 1 < cbs.length) await new Promise(r => setTimeout(r, 60));
             }
         }
         btnExtract.innerText = '提取内容 (图/磁力/种子/txt/压缩包)';
@@ -9246,5 +9305,6 @@
         });
     })();
 
+    bootMark('面板与按钮');
     _tBootEnd = performance.now();
 })();
