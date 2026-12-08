@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.44
+// @version      15.45
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -29,6 +29,9 @@
 
 (function() {
     'use strict';
+    // 整段脚本同步启动的起点（卡顿归因用：判断长任务是不是落在本脚本的启动代码里）
+    const _tBoot0 = performance.now();
+    let _tBootEnd = 0;                          // 脚本末尾写入
 
     if (!document.body) return;
 
@@ -178,28 +181,9 @@
         return m ? m[1] : '';
     };
 
-    // ---- 卡顿自检：主线程单个任务超过 300ms 时在控制台留一条记录 ----
-    // 用户反馈"点不动、只渲染一半"时，把 F12 控制台里的 [卡顿自检] 行发我就能定位
-    try {
-        if (window.PerformanceObserver) {
-            new PerformanceObserver((list) => {
-                list.getEntries().forEach(en => {
-                    if (en.duration >= 100 && en.duration < 300) {
-                        // 中等长任务不打扰用户，但写进日志文件，事后能看完整时间线
-                        logToFile('[LONG] ' + Math.round(en.duration) + 'ms @' + Math.round(en.startTime) + 'ms');
-                    }
-                    if (en.duration >= 300) {
-                        console.warn('[卡顿自检] 主线程被占用 ' + Math.round(en.duration) + 'ms（' +
-                            Math.round(en.startTime) + 'ms 时刻）。卡片=' +
-                            document.querySelectorAll('tbody[id^="normalthread_"]').length +
-                            ' 已处理=' + document.querySelectorAll('tbody[data-custom-processed]').length +
-                            ' 队列=' + (typeof _nodeQueue !== 'undefined' ? _nodeQueue.length : '?') +
-                            '。若此时正好卡住，请截图这行。');
-                    }
-                });
-            }).observe({ entryTypes: ['longtask'] });
-        }
-    } catch (e) {}
+    // ---- 卡顿归因 ----
+    // 旧版「卡顿自检」只报一个毫秒数，看不出是谁占的；v15.45 换成带脚本归属的「卡顿归因」，
+    // 它要用到后面才定义的 logToFile，所以整段挪到 perfMark 之后
 
     // 自动清理过期记录 + 构建 Set 加速查找
     const HIDDEN_TID_SET = new Set();
@@ -547,8 +531,12 @@
             /* 内容再多也不能把整屏占满：超出就区内滚动 */
             max-height: 65vh;
             overflow-y: auto;
-            overscroll-behavior: contain;
-            /* 吸顶时盖住下方滚动内容，加一点极淡的分隔感 */
+            /* v15.45：这里原来还有一行 overscroll-behavior: contain，是排行榜「卡顿」的头号元凶。
+               吸顶区带 overflow:auto 本身就是个滚动容器，哪怕里面没有任何可滚动的内容；
+               contain 的意思是「滚轮落在我身上时不许把滚动传给页面」——
+               于是鼠标停在卡片上（排行榜卡片几乎整张都是吸顶区）时滚轮纹丝不动，
+               鼠标挪到卡片外的空白处才突然能滚，看起来就像页面卡死。
+               这里保持默认 auto：吸顶区自己滚到底后，继续把滚动交给页面 */
             box-shadow: 0 4px 8px -6px rgba(0,0,0,0.35);
         }
         /* 关掉吸顶（设置里可关）：不再有 sticky 计算，也不再为每张卡片建滚动容器 */
@@ -1073,9 +1061,128 @@
 
     // 性能打点：只进文件，不弹气泡（免得刷屏）
     const perfMark = (label, extra) => {
-        if (!_logSrvOk && !_logFileHandle) return;
+        // 不看 _logSrvOk：启动阶段的打点发生在探测日志服务之前，那时它一定是 false，
+        // 之前在这里直接 return，结果最关键的 wrapRanklistRows / initNodes / applyListColumns
+        // 三条打点从来没写进过日志文件（logToFile 自己会先缓冲、连上后补发）
         logToFile('[PERF] ' + label + (extra ? ' ' + extra : '') + ' @' + Math.round(performance.now()) + 'ms');
     };
+
+    // ================= 卡顿归因（v15.45） =================
+    // 旧版只报「主线程被占用 xxx ms」，看不出是谁占的：本脚本、浏览器排版、站点脚本还是别的扩展。
+    // 这里换成 Long Animation Frames API（Chrome 123+）：每个超过 50ms 的帧都会带出
+    //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
+    //   ② 帧末尾有多少时间花在样式重算 + 布局上
+    // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
+    const SCRIPT_VERSION = '15.45';
+    const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
+    const _spanStart = (label) => ({ label, t0: performance.now() });
+    const _spanEnd = (s) => {
+        if (!s) return;
+        s.t1 = performance.now();
+        _perfSpans.push(s);
+        if (_perfSpans.length > 120) _perfSpans.shift();
+    };
+    const _pageTag = () => {
+        try {
+            const p = location.pathname + location.search;
+            return p.length > 70 ? p.slice(0, 70) + '…' : p;
+        } catch (e) { return '?'; }
+    };
+    const _ctxCounts = () =>
+        '卡片=' + document.querySelectorAll('tbody[id^="normalthread_"]').length +
+        ' 已处理=' + document.querySelectorAll('tbody[data-custom-processed]').length +
+        ' 队列=' + (typeof _nodeQueue !== 'undefined' ? _nodeQueue.length : '?');
+    const _r1 = (n) => Math.round(n);
+    let _attrSeq = 0;
+    let _attrMode = '不支持（浏览器太旧）';
+    // longtask：任务一结束就上报，时间准、不依赖后续有没有渲染帧；LOAF：要等这一帧渲染完才出，但带脚本归属。
+    // 两者配对：长任务先记下，最多等 1.5 秒让对应的 LOAF 帧来「认领」；等不到就按纯长任务先报，免得日志迟迟不出
+    const _pendingTasks = [];                   // {s0, s1, ts, done}
+    const _loafEntries = [];                    // 最近收到的 LOAF 帧
+    let _attrDrainTimer = 0;
+    const _reportLongFrame = (en) => {
+        // en：LOAF 帧；null = 只有 longtask、没等到帧归属
+        const isLoaf = !!en;
+        const dur = isLoaf ? en.duration : 0;
+        if (_attrSeq >= 120 && dur < 500) return;          // 刷屏保护：超过 120 条后只记 500ms 以上的
+        const open = _pendingTasks.filter(p => !p.done);
+        const covered = isLoaf ? open.filter(p => p.s0 < en.startTime + dur && p.s1 > en.startTime) : [];
+        const t0 = isLoaf ? en.startTime : (covered.length || open.length ? Math.min.apply(null, (covered.length ? covered : open).map(p => p.s0)) : NaN);
+        const t1 = isLoaf ? en.startTime + dur : (covered.length || open.length ? Math.max.apply(null, (covered.length ? covered : open).map(p => p.s1)) : NaN);
+        if (!isFinite(t0) || !isFinite(t1)) return;
+        _attrSeq++;
+        (covered.length ? covered : open).forEach(p => { p.done = true; });
+        const head = '[卡顿归因#' + _attrSeq + '] v' + SCRIPT_VERSION + ' ' + _pageTag() + ' | ' +
+            (isLoaf ? _r1(dur) + 'ms 的帧' : '长任务 ' + _r1(t1 - t0) + 'ms') + ' @' + _r1(t0) + 'ms' +
+            (isLoaf && covered.length ? '（含 ' + covered.length + ' 个长任务，合计 ' + _r1(covered.reduce((a, p) => a + (p.s1 - p.s0), 0)) + 'ms）' : '') +
+            ' | ' + _ctxCounts() + (document.hidden ? ' | 后台标签' : '');
+        const lines = [];
+        if (isLoaf) {
+            // ① 帧内跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）。地址为空的多半是跨域脚本或浏览器内部
+            const sc = (en.scripts || []).map(x =>
+                (x.sourceFunctionName || '(匿名)') +
+                (x.sourceURL ? ' @' + String(x.sourceURL).split('/').pop().slice(0, 48) : '') +
+                ' ' + _r1(x.duration) + 'ms' +
+                (x.forcedStyleAndLayoutDuration >= 1 ? '(其中强制排版' + _r1(x.forcedStyleAndLayoutDuration) + 'ms)' : '') +
+                ' <' + String(x.invoker || x.invokerType || '?').slice(0, 60) + '>');
+            lines.push('帧内脚本(' + sc.length + '): ' + (sc.length ? sc.join(' ; ') : '无'));
+            // ② 帧末尾的样式重算 + 布局（styleAndLayoutStart 是绝对时间戳，0 = 本帧没排版）
+            let renderMs = 0;
+            if (en.styleAndLayoutStart > 0 && t1 > en.styleAndLayoutStart) renderMs = Math.max(0, t1 - Math.max(t0, en.styleAndLayoutStart));
+            lines.push('样式重算+布局≈' + _r1(renderMs) + 'ms，阻塞输入≈' + _r1(en.blockingDuration || 0) + 'ms');
+        } else {
+            lines.push('（这一帧的渲染归属还没出来，先按长任务记录）');
+        }
+        // ③ 本脚本自己的执行段
+        const ours = _perfSpans.filter(sp => sp.t1 != null && sp.t1 > t0 && sp.t0 < t1)
+            .map(sp => sp.label + ' ' + _r1(Math.min(sp.t1, t1) - Math.max(sp.t0, t0)) + 'ms');
+        if (_tBootEnd > t0 && _tBoot0 < t1) {
+            ours.unshift('脚本同步启动 ' + _r1(Math.min(_tBootEnd, t1) - Math.max(_tBoot0, t0)) + 'ms');
+        }
+        lines.push('本脚本执行段: ' + (ours.length ? ours.join(' ; ') : '无 → 这段时间不在本脚本代码里（浏览器排版 / 站点脚本 / 其他扩展）'));
+        logToFile([head].concat(lines.map(l => '    ' + l)).join('\n'));
+        if (t1 - t0 >= 300) console.warn(head + '\n' + lines.map(l => '    ' + l).join('\n'));
+    };
+    const _attrDrain = () => {
+        _attrDrainTimer = 0;
+        const now = performance.now();
+        // 先让 LOAF 帧认领落在它里面的长任务（帧归属比纯长任务信息多）
+        while (_loafEntries.length) {
+            const en = _loafEntries.shift();
+            if (!en._reported) { en._reported = true; _reportLongFrame(en); }
+        }
+        // 等不到帧归属、已经放了 1.5 秒的长任务：按「纯长任务」报掉
+        if (_pendingTasks.some(p => !p.done && now - p.ts >= 1500)) _reportLongFrame(null);
+    };
+    const _attrSchedule = (delay) => {
+        if (_attrDrainTimer) clearTimeout(_attrDrainTimer);
+        _attrDrainTimer = setTimeout(_attrDrain, delay);
+    };
+    try {
+        if (window.PerformanceObserver) {
+            new PerformanceObserver((list) => {
+                list.getEntries().forEach(en => {
+                    if (en.duration < 100) return;
+                    _pendingTasks.push({ s0: en.startTime, s1: en.startTime + en.duration, ts: performance.now(), done: false });
+                    if (_pendingTasks.length > 12) _pendingTasks.shift();
+                    _attrSchedule(1500);                       // 给 LOAF 留时间来认领
+                });
+            }).observe({ entryTypes: ['longtask'] });
+            if (PerformanceObserver.supportedEntryTypes && PerformanceObserver.supportedEntryTypes.indexOf('long-animation-frame') >= 0) {
+                _attrMode = 'longtask + Long Animation Frames（帧内脚本归属）';
+                new PerformanceObserver((list) => {
+                    list.getEntries().forEach(en => {
+                        if (en.duration < 100) return;
+                        _loafEntries.push(en);
+                        if (_loafEntries.length > 12) _loafEntries.shift();
+                    });
+                    _attrSchedule(50);
+                }).observe({ entryTypes: ['long-animation-frame'] });
+            } else {
+                _attrMode = 'longtask（浏览器太旧，无脚本归属）';
+            }
+        }
+    } catch (e) {}
 
     const pickLogFile = async () => {
         if (!window.showSaveFilePicker) {
@@ -1305,7 +1412,7 @@
         }
     };
 
-    const fetchThreadData = async (url) => {
+    const _fetchThreadDataRaw = async (url) => {
         if (STATE.threadCache[url]) return STATE.threadCache[url];
         try {
             const response = await fetch(url);
@@ -1401,6 +1508,11 @@
             console.error('抓取失败:', error);
             return null;
         }
+    };
+    // 卡顿归因用：把「抓取帖子 + 解析整页 HTML」整段记成一个执行段
+    const fetchThreadData = async (url) => {
+        const _sp = _spanStart('fetchThreadData(抓取并解析帖子页)');
+        try { return await _fetchThreadDataRaw(url); } finally { _spanEnd(_sp); }
     };
 
     // ================= 文件提取辅助函数 =================
@@ -2894,7 +3006,7 @@
     try { restoreLogFile(); } catch (e) {}
     // 优先探测本地日志服务；没开就每 20 秒重试一次（开了之后无需刷新页面）
     probeLogServer().then(ok => {
-        if (ok) logToFile('===== 已连接日志服务 ' + new Date().toLocaleString() + ' =====');
+        if (ok) logToFile('===== v' + SCRIPT_VERSION + ' 已连接日志服务 ' + new Date().toLocaleString() + ' =====\n页面: ' + _pageTag() + ' | 卡顿归因: ' + _attrMode);
         setInterval(() => { if (!_logSrvOk) probeLogServer(); }, 20000);
     });
     const setStickyTitleFont = (px) => {
@@ -3158,18 +3270,35 @@
     // 期间点击没反应、渲染只出来一半，这里改成每帧只处理一小批
     const _nodeQueue = [];
     let _nodeQueueRaf = 0;
+    const _flushStats = { batches: 0, cards: 0, total: 0, max: 0 };
     // 后台标签页里 requestAnimationFrame 不触发，退化成 setTimeout，避免卡片一直没被处理
     const _queueTick = (fn) => document.hidden ? setTimeout(fn, 16) : requestAnimationFrame(fn);
     const _flushNodeQueue = () => {
         _nodeQueueRaf = 0;
         const t0 = performance.now();
+        const _sp = _spanStart('flushQueue');
         let n = 0;
         while (_nodeQueue.length && n < 5 && performance.now() - t0 < 8) {
             const tb = _nodeQueue.shift();
             n++;
             try { processThreadNode(tb); } catch (err) { console.error('[自定义] 处理卡片失败', err); }
         }
-        if (n > 0) perfMark('flushQueue', 'batch=' + n + ' left=' + _nodeQueue.length + ' cost=' + Math.round(performance.now() - t0) + 'ms');
+        _sp.label = 'flushQueue(' + n + '张)';
+        _spanEnd(_sp);
+        // 不再每批记一行（100 张卡片要刷 20 行，把真正有用的归因记录淹没）：
+        // 攒着，等队列清空时汇总成一行
+        if (n > 0) {
+            const _cost = Math.round(performance.now() - t0);
+            _flushStats.batches++;
+            _flushStats.cards += n;
+            _flushStats.total += _cost;
+            if (_cost > _flushStats.max) _flushStats.max = _cost;
+            if (_nodeQueue.length === 0) {
+                perfMark('flushQueue', '完成 ' + _flushStats.cards + ' 张 / ' + _flushStats.batches + ' 批，累计 ' + _flushStats.total +
+                    'ms，最大单批 ' + _flushStats.max + 'ms');
+                _flushStats.batches = 0; _flushStats.cards = 0; _flushStats.total = 0; _flushStats.max = 0;
+            }
+        }
         if (_nodeQueue.length) _nodeQueueRaf = _queueTick(_flushNodeQueue);
     };
     const scheduleThreadNode = (tb) => {
@@ -3223,20 +3352,24 @@
         table.style.display = _prevDisplay;
         return n;
     };
-    const _tWrap0 = performance.now();
+    let _sp = _spanStart('wrapRanklistRows');
     const _wrapN = wrapRanklistRows();
+    _spanEnd(_sp);
     const _ranklistWrapped = _wrapN > 0;
-    perfMark('wrapRanklistRows', 'rows=' + _wrapN + ' cost=' + Math.round(performance.now() - _tWrap0) + 'ms');
+    perfMark('wrapRanklistRows', 'rows=' + _wrapN);
 
-    const _tInit0 = performance.now();
+    _sp = _spanStart('initNodes');
     const _initNodes = Array.from(document.querySelectorAll('tbody[id^="normalthread_"]'));
-    perfMark('initNodes', 'cards=' + _initNodes.length + ' mode=' + (_initNodes.length <= 40 ? 'sync' : 'queue') + ' cost=' + Math.round(performance.now() - _tInit0) + 'ms');
     if (_initNodes.length <= 40) {
         // 首屏卡片不多时直接同步处理，避免样式晚一帧闪一下
+        _sp.label = 'processThreadNode×' + _initNodes.length;
         _initNodes.forEach(processThreadNode);
     } else {
+        _sp.label = 'initNodes(' + _initNodes.length + '张入队)';
         _initNodes.forEach(scheduleThreadNode);
     }
+    _spanEnd(_sp);
+    perfMark('initNodes', 'cards=' + _initNodes.length + ' mode=' + (_initNodes.length <= 40 ? 'sync' : 'queue'));
 
     const observer = new MutationObserver((mutationsList) => {
         for (let mutation of mutationsList) {
@@ -3646,8 +3779,10 @@
 
         table.insertBefore(colgroup, table.firstChild);
     };
+    _sp = _spanStart('fixTableColumnWidths+applyListColumns');
     fixTableColumnWidths();
     applyListColumns();
+    _spanEnd(_sp);
     // 卡片初始化时（_initNodes）可能还没进入多列模式、有的 tbody 还没建好，
     // 这里布局稳定后再把隐藏/高亮应用一遍，免得隐藏记录"看起来没生效"
     try { reapplyFilters(); } catch (e) {}
@@ -4785,7 +4920,12 @@
     logFileLabel.innerText = '📝 日志写入桌面 userscript-log.txt';
     const logFileStatusEl = document.createElement('span');
     logFileStatusEl.style.cssText = 'font-size:11px; color:#888; flex:1 1 100%; line-height:1.5;';
+    let _logStatusKey = '';
     const refreshLogFileStatus = () => {
+        const key = _logSrvOk ? 'srv' : (_logFileHandle ? 'file:' + _logFileHandle.name + '|' + _logFileStatus : 'off');
+        // 状态没变就不碰 DOM：innerText 赋值会强制一次排版，这个函数每 3 秒跑一次，面板开着时等于每 3 秒强制重排一回
+        if (key === _logStatusKey) return;
+        _logStatusKey = key;
         if (_logSrvOk) {
             logFileStatusEl.innerText = '🟢 已连接日志服务（127.0.0.1:9527），日志实时追加到桌面 userscript-log.txt';
             logFileStatusEl.style.color = '#1a7f37';
@@ -7133,7 +7273,7 @@
     btnGroup.appendChild(btnOffline115);
 
     // 永久隐藏帖子 —— 共用记录函数（二次扫描，防无缝翻页并发插入）
-    const recordCurrentPageTids = async () => {
+    const _recordCurrentPageTidsRaw = async () => {
         const now = Date.now();
         const collectTids = () => {
             const items = [];
@@ -7241,6 +7381,10 @@
             beforeTotal: STATE.hiddenTids.length - totalAdded,
             afterTotal: STATE.hiddenTids.length
         };
+    };
+    const recordCurrentPageTids = async () => {
+        const _sp = _spanStart('recordCurrentPageTids(记录当前页)');
+        try { return await _recordCurrentPageTidsRaw(); } finally { _spanEnd(_sp); }
     };
 
     const btnHideTidsRecord = createBtn('📝 记录当前页所有帖子', '#fd7e14');
@@ -9102,4 +9246,5 @@
         });
     })();
 
+    _tBootEnd = performance.now();
 })();
