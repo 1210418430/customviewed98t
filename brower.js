@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.49
+// @version      15.50
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -54,6 +54,7 @@
         listColumns: GM_getValue('custom_list_columns', 3), // 列表页多列显示的列数 2~5
         titleCopyEnabled: GM_getValue('custom_title_copy', true), // 标题下方复制一份纯文本
         stickyHeadEnabled: GM_getValue('custom_sticky_head', true), // 多列下标题吸顶（卡顿时可关）
+        cvOptimize: GM_getValue('custom_cv_optimize', true),        // 屏幕外卡片跳过渲染（卡死排查可关）
         stickyTitleFont: GM_getValue('custom_sticky_title_font', 18), // 吸顶区标题字号 px
         buttonStyle: GM_getValue('custom_button_style', 'rect'), // 'rect' | 'circle' 收藏/打开按钮样式
         scrollBallEnabled: GM_getValue('custom_scroll_ball_enabled', true),
@@ -357,8 +358,7 @@
             /* 只渲染视口附近的卡片：100 张卡片一次性从 table 布局切成 flex 布局要 400ms+，
                加了这条之后屏幕外的卡片浏览器直接跳过，重排成本降一个量级 */
             content-visibility: auto;
-            contain-intrinsic-size: auto 320px;
-            flex: 0 0 calc((100% - (var(--custom-cols, 3) - 1) * 10px) / var(--custom-cols, 3));
+            contain-intrinsic-size: auto 320px;            flex: 0 0 calc((100% - (var(--custom-cols, 3) - 1) * 10px) / var(--custom-cols, 3));
             max-width: calc((100% - (var(--custom-cols, 3) - 1) * 10px) / var(--custom-cols, 3));
             box-sizing: border-box;
             margin: 0 !important;
@@ -372,6 +372,11 @@
         table.custom-grid-mode > tbody[id^="normalthread_"]:hover {
             border-color: #c9d4e3;
             box-shadow: 0 2px 8px rgba(0,0,0,0.06);
+        }
+        /* 设置里关掉「屏幕外卡片跳过渲染」时用这条（排查「页面无响应」时对比用） */
+        table.custom-grid-mode.custom-no-cv > tbody[id^="normalthread_"] {
+            content-visibility: visible;
+            contain-intrinsic-size: none;
         }
         /* 分页分隔行 / 页脚等非帖子 tbody 占满整行 */
         table.custom-grid-mode > tbody:not([id^="normalthread_"]) {
@@ -1117,9 +1122,11 @@
             if (gap > 3000) logToFile('[卡死检测] 主线程刚才无响应 ' + Math.round(gap / 1000) + ' 秒，卡住前最后进度: ' + _hbLabel);
             if (++_extraTick % 25 === 0) {
                 try {
-                    _hbExtra = '元素数=' + document.getElementsByTagName('*').length +
+                    const _doms = document.getElementsByTagName('*').length;
+                    _hbExtra = '元素数=' + _doms +
                         ' 图片=' + document.images.length +
-                        ' 文档高=' + Math.round(document.documentElement.scrollHeight / 100) / 10 + 'kpx';
+                        ' 文档高=' + Math.round(document.documentElement.scrollHeight / 100) / 10 + 'kpx' +
+                        ' 站点验证脚本=' + (document.querySelector('script[src*="challenge-platform"], iframe[src*="challenge-platform"], #challenge-form, .cf-browser-verification') ? '有' : '无');
                 } catch (e) { _hbExtra = ''; }
             }
             if (_watchdogWorker) { try { _watchdogWorker.postMessage({ seq: _hbSeq, label: _hbLabel, extra: _hbExtra }); } catch (e) {} }
@@ -1137,7 +1144,7 @@
     //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
     //   ② 帧末尾有多少时间花在样式重算 + 布局上
     // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
-    const SCRIPT_VERSION = '15.49';
+    const SCRIPT_VERSION = '15.50';
     const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
     const _spanStack = [];
     const _spanStart = (label) => { const s = { label, t0: performance.now() }; _spanStack.push(s); progress(label); return s; };
@@ -2061,8 +2068,16 @@
     const offline115ListDirItems = async (cid) => {
         const out = [];
         let offset = 0;
+        let pages = 0;
         const limit = 1150;
         while (true) {
+            pages++;
+            progress('115: 列目标目录（第 ' + pages + ' 页，已有 ' + out.length + ' 项）');
+            if (pages > 30) {
+                // 3 万项还没列完：目录太大了，继续列只会让改名流程又慢又耗内存
+                logToFile('[115] 目标目录条目超过 ' + out.length + '，停止继续列目录');
+                break;
+            }
             const resp = await api115.get(`https://webapi.115.com/files?aid=1&cid=${cid || '0'}&o=user_ptime&asc=0&offset=${offset}&show_dir=1&limit=${limit}&format=json`);
             if (!resp || !resp.state || !Array.isArray(resp.data) || resp.data.length === 0) break;
             out.push(...resp.data);
@@ -2113,8 +2128,10 @@
         const usedFids = new Set();
         const deadline = Date.now() + 60000;
         let emptyRounds = 0; // 连续多轮没有新条目就早退，别让用户干等
+        let _round = 0;
 
         while (Date.now() < deadline && resolved.size < list.length) {
+            _round++;
             let newItems = [];
             try {
                 const items = await offline115ListDirItems(cid);
@@ -2124,6 +2141,7 @@
                 });
             } catch (e) { /* 忽略，下一轮再试 */ }
 
+            progress('115: 改名第 ' + _round + ' 轮，目录新增 ' + newItems.length + ' 项，待认领 ' + (list.length - resolved.size) + ' 项');
             // 任务名：磁力的真实名称，用来匹配目录里那一项
             const taskNameByHash = new Map();
             try {
@@ -2172,6 +2190,7 @@
                         cands.push({ e, f, score });
                     });
                 });
+                progress('115: 按相似度比对 ' + cands.length + ' 组');
                 cands.sort((a, b) => b.score - a.score);
                 let claimed = 0;
                 for (const c of cands) {
@@ -2214,6 +2233,7 @@
             return { ok: 0, fail: list.length };
         }
 
+        progress('115: 批量改名 ' + items.length + ' 项');
         let ok = 0, fail = 0;
         for (let i = 0; i < items.length; i += 50) {
             const batch = items.slice(i, i + 50);
@@ -2276,6 +2296,7 @@
 
     // 推送核心（列表页/详情页共用）：opts.title 存在时，推完按标题改名
     const offline115PushLinks = async (links, btn, opts = {}) => {
+        progress('115: 推送 ' + links.length + ' 条链接');
         const folderNameOverride = opts.folderNameOverride;
         const title = opts.title || '';
         const logTag = opts.logTag || '从帖子推送';
@@ -2288,10 +2309,7 @@
         const origText = btn ? btn.innerText : '';
         if (btn) btn.innerText = '推送中...';
 
-        const log = (msg) => {
-            if (logEl) { logEl.innerText += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
-            pushLogBubble(msg, 'panel');
-        };
+        const log = (msg) => logToPanel(logEl, msg);
 
         log(`\n--- ${logTag} (${links.length} 条) ---`);
 
@@ -3883,6 +3901,7 @@
             fixTableColumnWidths();
             // 单列同样要吸顶：设吸顶偏移 + 解开阻断 sticky 的 overflow
             table.classList.toggle('custom-no-sticky', !STATE.stickyHeadEnabled);
+        table.classList.toggle('custom-no-cv', STATE.cvOptimize === false);
             applyStickyFix(table);
             perfMark('applyListColumns', 'single cost=' + Math.round(performance.now() - _tCols0) + 'ms');
             return;
@@ -3893,6 +3912,7 @@
         table.classList.add('custom-grid-mode');
         // 吸顶开关（卡顿时可以在设置里关掉，交给浏览器省下 sticky 计算）
         table.classList.toggle('custom-no-sticky', !STATE.stickyHeadEnabled);
+        table.classList.toggle('custom-no-cv', STATE.cvOptimize === false);
         // 解开阻断 sticky 的 overflow:hidden（表格本身 + 外层包裹层 + 每张卡片的标题容器）
         applyStickyFix(table);
         perfMark('applyListColumns', 'multi cols=' + cols + ' cost=' + Math.round(performance.now() - _tCols0) + 'ms');
@@ -4588,6 +4608,28 @@
     stickyHeadRow.appendChild(stickyHeadLabel);
     stickyHeadRow.appendChild(stickyHeadSwitch);
     settingsPanel.appendChild(stickyHeadRow);
+
+    // 屏幕外卡片跳过渲染（content-visibility）开关：卡死排查用
+    // 有几次「页面无响应」卡在浏览器排版上，需要能一键关掉它做对比
+    const cvRow = document.createElement('div');
+    cvRow.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px dashed #ccc;';
+    const cvLabel = document.createElement('span');
+    cvLabel.innerText = '⚡ 屏幕外卡片跳过渲染';
+    cvLabel.title = 'content-visibility: auto。开启后滚动/初始化更快；如果出现「页面无响应」可以关掉它做对比';
+    cvLabel.style.cssText = 'font-size: 13px; font-weight: bold; color: #333;';
+    const cvSwitch = document.createElement('input');
+    cvSwitch.type = 'checkbox';
+    cvSwitch.checked = STATE.cvOptimize !== false;
+    cvSwitch.style.cssText = 'cursor: pointer; width: 16px; height: 16px;';
+    cvSwitch.onchange = (e) => {
+        STATE.cvOptimize = e.target.checked;
+        saveState('custom_cv_optimize', STATE.cvOptimize);
+        applyListColumns();
+        showToast(STATE.cvOptimize ? '⚡ 已开启屏幕外跳过渲染' : '⚡ 已关闭（每张卡片都会完整排版）', 'info');
+    };
+    cvRow.appendChild(cvLabel);
+    cvRow.appendChild(cvSwitch);
+    settingsPanel.appendChild(cvRow);
 
     // 标题下方显示可复制的纯文本
     const titleCopyRow = document.createElement('div');
@@ -6913,17 +6955,21 @@
     renderFavorites();
 
     // 日志辅助函数（限制行数）
+    // ⚠️ 旧写法是 `logEl.innerText += msg`，读一次 innerText（整个日志框的文本序列化 + 强制排版）、
+    // 又读一次 split、再写回、再读 scrollHeight —— 一行日志 3~4 次强制重排。
+    // 改名/推送时日志一多（目录新增、逐条改名）就是成百上千次，属于自己把自己拖死。
+    // 改成自己维护一份文本缓冲，每次只写一次 textContent。
+    const _panelLogBuf = new WeakMap();
     const logToPanel = (logEl, msg) => {
         // 面板日志同时弹成气泡：115 操作时面板往往是关着的，不弹出来用户根本看不到进度
         pushLogBubble(msg, 'panel');
         if (!logEl) return;
-        logEl.innerText += msg + '\n';
-        // 限制行数
+        let lines = _panelLogBuf.get(logEl);
+        if (!lines) { lines = logEl.textContent ? logEl.textContent.split('\n') : []; _panelLogBuf.set(logEl, lines); }
+        lines.push(String(msg));
         const maxLines = STATE.offline115LogMaxLines || 100;
-        const lines = logEl.innerText.split('\n');
-        if (lines.length > maxLines) {
-            logEl.innerText = lines.slice(lines.length - maxLines).join('\n');
-        }
+        if (lines.length > maxLines) lines.splice(0, lines.length - maxLines);
+        logEl.textContent = lines.join('\n');
         logEl.scrollTop = logEl.scrollHeight;
     };
 
