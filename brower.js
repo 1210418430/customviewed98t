@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.46
+// @version      15.47
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -1074,17 +1074,64 @@
         logToFile('[PERF] ' + label + (extra ? ' ' + extra : '') + ' @' + Math.round(performance.now()) + 'ms');
     };
 
+    // ================= 卡死检测（v15.47） =================
+    // 主线程一旦卡死，页面里的任何代码都跑不了，日志也就断了：上一版日志停在「23:34:27 第 5.2 秒」，
+    // 之后 3 分钟一个字都没有，完全看不出卡在哪一行。
+    // 这里开一个 Web Worker（另一个线程）：主线程每 500ms 给它发一次「当前在做什么」，
+    // 主线程超过 3 秒没发，Worker 就自己把「最后进度」直接 POST 给日志服务，不经过主线程。
+    let _watchdogWorker = null;
+    let _watchdogState = '未启动';
+    let _hbLabel = '脚本启动';
+    let _hbSeq = 0;
+    let _hbLastTick = performance.now();
+    const _shortUrl = (u) => { const s = String(u || ''); const m = s.match(/tid=(\d+)/) || s.match(/thread-(\d+)/); return m ? 'tid=' + m[1] : s.slice(-40); };
+    const progress = (label) => {
+        if (label !== _hbLabel) _hbSeq++;          // 步号只在进度变化时 +1，日志里的「第 N 步」才有意义
+        _hbLabel = label;
+        if (_watchdogWorker) { try { _watchdogWorker.postMessage({ seq: _hbSeq, label }); } catch (e) {} }
+    };
+    try {
+        const _logUrl = String(GM_getValue('custom_log_server_url', '') || 'http://127.0.0.1:9527') + '/log';
+        const _wdSrc =
+            "var last=Date.now(), seq=0, label='', reported=-5000;" +
+            "function stamp(){ var d=new Date(); function p(n){return (n<10?'0':'')+n;} return '['+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+'] '; }" +
+            "function report(txt){ try { fetch(" + JSON.stringify(_logUrl) + ", { method:'POST', headers:{'Content-Type':'text/plain;charset=UTF-8'}, body: stamp() + txt + '\\n' }).catch(function(){}); } catch(e){} }" +
+            "onmessage = function(e){ var idle = Date.now()-last; last=Date.now(); seq=e.data.seq; label=e.data.label; if (reported > 0) { report('[卡死检测] 主线程恢复响应，刚才卡了 ' + Math.round(idle/1000) + ' 秒'); reported=0; } };" +
+            "setInterval(function(){ var idle=Date.now()-last; if (idle>3000 && idle-reported>5000) { reported=idle; report('[卡死检测] 主线程已经 ' + Math.round(idle/1000) + ' 秒没有响应。卡住前最后进度: ' + label + '（第 ' + seq + ' 步）'); } }, 1000);";
+        _watchdogWorker = new Worker(URL.createObjectURL(new Blob([_wdSrc], { type: 'text/javascript' })));
+        _watchdogWorker.onerror = () => { _watchdogState = '不可用（Worker 报错）'; _watchdogWorker = null; };
+        _watchdogState = '运行中';
+        // 主线程这边每 500ms 心跳一次；醒来发现刚才断了很久，也记一笔
+        setInterval(() => {
+            const now = performance.now();
+            const gap = now - _hbLastTick;
+            _hbLastTick = now;
+            if (gap > 3000) logToFile('[卡死检测] 主线程刚才无响应 ' + Math.round(gap / 1000) + ' 秒，卡住前最后进度: ' + _hbLabel);
+            if (_watchdogWorker) { try { _watchdogWorker.postMessage({ seq: _hbSeq, label: _hbLabel }); } catch (e) {} }
+        }, 500);
+    } catch (e) {
+        _watchdogState = '不可用（' + (e && e.message) + '）';
+        _watchdogWorker = null;
+    }
+    // 控制台里可以看一眼卡死检测的状态和当前进度
+    try { window.__customDiag = () => ({ 卡死检测: _watchdogState, 当前进度: _hbLabel, 步号: _hbSeq, 版本: SCRIPT_VERSION }); } catch (e) {}
+
     // ================= 卡顿归因（v15.45） =================
     // 旧版只报「主线程被占用 xxx ms」，看不出是谁占的：本脚本、浏览器排版、站点脚本还是别的扩展。
     // 这里换成 Long Animation Frames API（Chrome 123+）：每个超过 50ms 的帧都会带出
     //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
     //   ② 帧末尾有多少时间花在样式重算 + 布局上
     // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
-    const SCRIPT_VERSION = '15.46';
+    const SCRIPT_VERSION = '15.47';
     const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
-    const _spanStart = (label) => ({ label, t0: performance.now() });
+    const _spanStack = [];
+    const _spanStart = (label) => { const s = { label, t0: performance.now() }; _spanStack.push(s); progress(label); return s; };
     const _spanEnd = (s) => {
         if (!s) return;
+        // 嵌套的执行段：里层结束时回到外层（还在提取流程里就别显示成「空闲」）。按对象找，执行段的 label 中途可能被改名
+        const _i = _spanStack.lastIndexOf(s);
+        if (_i >= 0) _spanStack.splice(_i, 1);
+        progress(_spanStack.length ? _spanStack[_spanStack.length - 1] : '空闲（刚完成: ' + s.label + '）');
         s.t1 = performance.now();
         _perfSpans.push(s);
         if (_perfSpans.length > 120) _perfSpans.shift();
@@ -1424,6 +1471,7 @@
     // 需要的东西全在首楼里，所以先用正则找到第一个 id="post_数字" 到第二个之间的片段，
     // 只把这几 KB 交给 DOMParser；找不到片段或片段里解析不出首楼时，退回整页解析。
     const _parseThreadDoc = (html) => {
+        progress('解析帖子 HTML ' + Math.round(html.length / 1024) + 'KB');
         const t0 = performance.now();
         let doc = null, fragBytes = 0;
         const re = /id=["']post_\d+["']/g;
@@ -1452,6 +1500,7 @@
     };
     const _parseStats = { n: 0, rawKB: 0, fragKB: 0, ms: 0, failed: 0 };
     const _fetchThreadDataRaw = async (url) => {
+        progress('抓取帖子页 ' + _shortUrl(url));
         if (STATE.threadCache[url]) return STATE.threadCache[url];
         try {
             const response = await fetch(url);
@@ -1557,6 +1606,7 @@
     // ================= 文件提取辅助函数 =================
     // 内联 ZIP 读取器 —— 从中央目录读取元数据，使用浏览器 DecompressionStream 解压
     const extractZipInline = async (buffer) => {
+        progress('解压压缩包附件（内联读取器）');
         const bytes = new Uint8Array(buffer);
         const td = new TextDecoder();
         const txtFiles = [];
@@ -1646,6 +1696,7 @@
 
     // JSZip 动态加载（仅作后备，正常情况下内联读取器已足够）
     const loadJSZip = async () => {
+        progress('加载 JSZip');
         if (window.JSZip) return window.JSZip;
         await new Promise((resolve, reject) => {
             const s = document.createElement('script');
@@ -1719,6 +1770,7 @@
 
     // 二进制下载（种子 / 压缩包）：同样 GM 优先，只有 GM 不可用时才退回 fetch
     const fetchBinary = async (url) => {
+        progress('下载附件 ' + String(url).slice(-40));
         const viaGM = async () => {
             const r = await gmFetch(url, 'arraybuffer');
             return r.response;
@@ -2717,6 +2769,7 @@
 
     // ================= 种子 → 磁力链接转换 =================
     const torrentToMagnet = async (torrentUrl) => {
+        progress('种子转磁力 ' + String(torrentUrl).slice(-40));
         // 第一步：下载种子文件（fetchBinary 内部会选通道 + 走并发闸门）
         let buffer;
         try {
@@ -2792,6 +2845,7 @@
     };
 
     const fetchTxtContent = async (url, referer) => {
+        progress('读取文本附件 ' + String(url).slice(-40));
         const ref = referer || location.href;
         // XHR 请求
         const xhrFetch = (u) => new Promise((resolve, reject) => {
@@ -3046,7 +3100,7 @@
     // 优先探测本地日志服务；没开就每 20 秒重试一次（开了之后无需刷新页面）
     probeLogServer().then(ok => {
         if (ok) logToFile('===== v' + SCRIPT_VERSION + ' 已连接日志服务 ' + new Date().toLocaleString() + ' =====\n页面: ' + _pageTag() + ' | 卡顿归因: ' + _attrMode +
-            '\n启动分段(脚本启动后第几毫秒): ' + _bootMarks.join(' ') + ' | 同步启动合计 ' + Math.round(_tBootEnd - _tBoot0) + 'ms');
+            '\n卡死检测: ' + _watchdogState + '\n启动分段(脚本启动后第几毫秒): ' + _bootMarks.join(' ') + ' | 同步启动合计 ' + Math.round(_tBootEnd - _tBoot0) + 'ms');
         setInterval(() => { if (!_logSrvOk) probeLogServer(); }, 20000);
     });
     const setStickyTitleFont = (px) => {
@@ -5779,6 +5833,7 @@
 
         const box = document.createElement('div');
         box.className = 'custom-extracted';
+        progress('渲染卡片（建图片/链接区）');
         box.style.cssText = 'margin-top:10px; padding-left:25px; display:flex; flex-direction:column; gap:8px; max-width:100%; overflow:hidden; box-sizing:border-box;';
 
         // ---- 图片 ----
@@ -6242,6 +6297,7 @@
                 });
             });
             const everyLink = [...allLinks, ...txtLinks];
+            progress('渲染链接列表 ' + everyLink.length + ' 条');
 
             // 本楼所属帖子的标题（用于「推送+标题」改名）
             const postTitle = (() => {
