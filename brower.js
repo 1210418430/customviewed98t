@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.50
+// @version      15.51
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -68,7 +68,7 @@
         concurrentDelay: GM_getValue('custom_concurrent_delay', 600),
         attachLimit: GM_getValue('custom_attach_limit', 12), // 单帖最多读取多少个附件（种子/TXT/压缩包）
         netDebug: GM_getValue('custom_net_debug', false), // 打印每个网络请求（排障用，默认关）
-        searchShowImage: GM_getValue('custom_search_show_image', false), // 搜索页卡片显示封面图（默认关，太占地方）
+        searchShowImage: GM_getValue('custom_search_show_image', true), // 搜索页卡片显示封面图（默认开，可关）
         offline115Cid: GM_getValue('offline_115_cid', '0'),
         offline115CidName: GM_getValue('offline_115_cid_name', '根目录'),
         offline115AutoOpen: GM_getValue('offline_115_auto_open', false),
@@ -659,6 +659,20 @@
             position: static;
             box-shadow: none;
         }
+        /* 单列（设置里关掉「列表多列」）时同样吸顶：不做卡片化排版，只把标题钉在顶部，
+           否则一屏只能看到一条搜索结果，翻起来很费劲 */
+        div.slst > ul > li.pbw.custom-search-card h3.custom-search-head {
+            position: sticky;
+            top: var(--custom-sticky-top, 0px);
+            z-index: 6;
+            background: #fff;
+            padding-bottom: 4px;
+            box-shadow: 0 4px 8px -6px rgba(0,0,0,0.35);
+        }
+        div.slst > ul > li.pbw.custom-search-card.custom-no-sticky h3.custom-search-head {
+            position: static;
+            box-shadow: none;
+        }
         div.slst.custom-search-grid .custom-search-card h3.custom-search-head a {
             font-size: var(--custom-title-fs, 18px) !important;
             line-height: 1.45 !important;
@@ -1144,7 +1158,7 @@
     //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
     //   ② 帧末尾有多少时间花在样式重算 + 布局上
     // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
-    const SCRIPT_VERSION = '15.50';
+    const SCRIPT_VERSION = '15.51';
     const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
     const _spanStack = [];
     const _spanStart = (label) => { const s = { label, t0: performance.now() }; _spanStack.push(s); progress(label); return s; };
@@ -3616,7 +3630,7 @@
             raf = 0;
             const h = detectTopBarHeight();
             const val = (h > 0 ? h + 4 : 0) + 'px';
-            document.querySelectorAll('table.custom-grid-mode, div.custom-search-grid').forEach(t => {
+            document.querySelectorAll('table.custom-grid-mode, div.custom-search-grid, div.slst').forEach(t => {
                 if (t.style.getPropertyValue('--custom-sticky-top') !== val) {
                     t.style.setProperty('--custom-sticky-top', val);
                 }
@@ -3675,6 +3689,15 @@
             root.classList.remove('custom-search-grid');
             root.style.removeProperty('--custom-cols');
             restoreStickyAncestors();
+            // 单列也吸顶：写吸顶偏移 + 解开阻断 sticky 的 overflow（和一览页的单列同一套做法）
+            const _navH = detectTopBarHeight();
+            root.style.setProperty('--custom-sticky-top', (_navH > 0 ? _navH + 4 : 0) + 'px');
+            bindStickyTopWatcher();
+            root.querySelectorAll('.custom-search-card').forEach(card => {
+                card.classList.toggle('custom-no-sticky', !STATE.stickyHeadEnabled);
+                const h3 = card.querySelector('h3.custom-search-head');
+                if (h3 && STATE.stickyHeadEnabled) { try { unblockStickyAncestors(h3); } catch (e) {} }
+            });
             return;
         }
         const cols = Math.max(2, Math.min(5, parseInt(STATE.listColumns, 10) || 3));
@@ -3707,8 +3730,8 @@
                 cb.style.cssText = 'width:15px;height:15px;margin-right:6px;vertical-align:middle;cursor:pointer;';
                 h3.insertBefore(cb, h3.firstChild);
             }
-            // 卡片高过屏幕时标题吸顶（与一览页同一套偏移）；多列关掉时不需要解开 overflow
-            if (STATE.listMultiColumn) unblockStickyAncestors(h3);
+            // 卡片高过屏幕时标题吸顶（与一览页同一套偏移）；单列、多列都要解一次 overflow
+            if (STATE.stickyHeadEnabled) { try { unblockStickyAncestors(h3); } catch (e) {} }
         }
 
         addViewedTag(link);
@@ -4819,7 +4842,7 @@
     searchImgRow.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px dashed #ccc;';
     const searchImgLabel = document.createElement('span');
     searchImgLabel.innerText = '🖼 搜索页显示图片';
-    searchImgLabel.title = '搜索结果卡片里是否显示帖子封面图。关闭后只提取链接，卡片更紧凑（默认关闭）。';
+    searchImgLabel.title = '搜索结果里是否显示帖子封面图（默认打开）。关掉后只提取链接，卡片更紧凑。';
     searchImgLabel.style.cssText = 'font-size: 13px; font-weight: bold; color: #333; cursor: help;';
     const searchImgSwitch = document.createElement('input');
     searchImgSwitch.type = 'checkbox';
