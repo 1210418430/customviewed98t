@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.48
+// @version      15.49
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -526,6 +526,11 @@
             object-fit: contain !important;
         }
         /* 卡片标题吸顶：卡片内容（图片/链接）比屏幕还高时，向下滚动标题始终可见 */
+        /* 提取出来的内容做成独立排版上下文：里面的图片加载/链接行增删只影响它自己，
+           不再牵动整页重排（真实页面上单次全页排版要几百毫秒） */
+        .custom-extracted {
+            contain: content;
+        }
         /* 单列 / 多列都用：标题容器吸顶（单列模式下 th 内的 div 同样可以 sticky） */
         .custom-card-head {
             position: sticky;            /* 由脚本探测顶部固定导航栏高度后写入，避免标题被导航栏压住 */
@@ -1096,19 +1101,29 @@
             "var last=Date.now(), seq=0, label='', reported=-5000;" +
             "function stamp(){ var d=new Date(); function p(n){return (n<10?'0':'')+n;} return '['+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+'] '; }" +
             "function report(txt){ try { fetch(" + JSON.stringify(_logUrl) + ", { method:'POST', headers:{'Content-Type':'text/plain;charset=UTF-8'}, body: stamp() + txt + '\\n' }).catch(function(){}); } catch(e){} }" +
-            "onmessage = function(e){ var idle = Date.now()-last; last=Date.now(); seq=e.data.seq; label=e.data.label; if (reported > 0) { report('[卡死检测] 主线程恢复响应，刚才卡了 ' + Math.round(idle/1000) + ' 秒'); reported=0; } };" +
+            "onmessage = function(e){ var idle = Date.now()-last; last=Date.now(); seq=e.data.seq; label=e.data.label; if (e.data.extra) label += ' ' + e.data.extra; if (reported > 0) { report('[卡死检测] 主线程恢复响应，刚才卡了 ' + Math.round(idle/1000) + ' 秒'); reported=0; } };" +
             "setInterval(function(){ var idle=Date.now()-last; if (idle>3000 && idle-reported>5000) { reported=idle; report('[卡死检测] 主线程已经 ' + Math.round(idle/1000) + ' 秒没有响应。卡住前最后进度: ' + label + '（第 ' + seq + ' 步）'); } }, 1000);";
         _watchdogWorker = new Worker(URL.createObjectURL(new Blob([_wdSrc], { type: 'text/javascript' })));
         _watchdogWorker.onerror = () => { _watchdogState = '不可用（Worker 报错）'; _watchdogWorker = null; };
         _watchdogState = '运行中';
-        // 主线程这边每 500ms 心跳一次；醒来发现刚才断了很久，也记一笔
+        // 主线程这边每 200ms 心跳一次（越密越能定位到「卡死前一瞬间」）；醒来发现刚才断了很久，也记一笔。
+        // 每 5 秒附带一次页面规模（元素数 / 文档高度），卡死时 Worker 会把它写进日志
+        let _hbExtra = '';
+        let _extraTick = 0;
         setInterval(() => {
             const now = performance.now();
             const gap = now - _hbLastTick;
             _hbLastTick = now;
             if (gap > 3000) logToFile('[卡死检测] 主线程刚才无响应 ' + Math.round(gap / 1000) + ' 秒，卡住前最后进度: ' + _hbLabel);
-            if (_watchdogWorker) { try { _watchdogWorker.postMessage({ seq: _hbSeq, label: _hbLabel }); } catch (e) {} }
-        }, 500);
+            if (++_extraTick % 25 === 0) {
+                try {
+                    _hbExtra = '元素数=' + document.getElementsByTagName('*').length +
+                        ' 图片=' + document.images.length +
+                        ' 文档高=' + Math.round(document.documentElement.scrollHeight / 100) / 10 + 'kpx';
+                } catch (e) { _hbExtra = ''; }
+            }
+            if (_watchdogWorker) { try { _watchdogWorker.postMessage({ seq: _hbSeq, label: _hbLabel, extra: _hbExtra }); } catch (e) {} }
+        }, 200);
     } catch (e) {
         _watchdogState = '不可用（' + (e && e.message) + '）';
         _watchdogWorker = null;
@@ -1122,7 +1137,7 @@
     //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
     //   ② 帧末尾有多少时间花在样式重算 + 布局上
     // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
-    const SCRIPT_VERSION = '15.48';
+    const SCRIPT_VERSION = '15.49';
     const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
     const _spanStack = [];
     const _spanStart = (label) => { const s = { label, t0: performance.now() }; _spanStack.push(s); progress(label); return s; };
@@ -1145,7 +1160,9 @@
     const _ctxCounts = () =>
         '卡片=' + document.querySelectorAll('tbody[id^="normalthread_"]').length +
         ' 已处理=' + document.querySelectorAll('tbody[data-custom-processed]').length +
-        ' 队列=' + (typeof _nodeQueue !== 'undefined' ? _nodeQueue.length : '?');
+        ' 队列=' + (typeof _nodeQueue !== 'undefined' ? _nodeQueue.length : '?') +
+        ' 元素=' + document.getElementsByTagName('*').length +
+        ' 图片=' + document.images.length;
     const _r1 = (n) => Math.round(n);
     let _attrSeq = 0;
     let _attrMode = '不支持（浏览器太旧）';
@@ -1499,14 +1516,39 @@
         return { doc, sliced };
     };
     const _parseStats = { n: 0, rawKB: 0, fragKB: 0, ms: 0, failed: 0 };
+    const _fetchStats = { n: 0, lastStatus: 0, warned: 0 };
+    let _fetchFailStreak = 0;      // 连续「返回内容里没有首楼」的次数（WAF/登录页/404 的特征）
+    const fetchFailStreak = () => _fetchFailStreak;
     const _fetchThreadDataRaw = async (url) => {
         progress('抓取帖子页 ' + _shortUrl(url));
         if (STATE.threadCache[url]) return STATE.threadCache[url];
         try {
             const response = await fetch(url);
             const html = await response.text();
+            // 记录每个抓取的状态：不是 200、或被重定向到别的地址，基本就是被站点拦了（WAF 验证页/登录页）
+            _fetchStats.n++;
+            _fetchStats.lastStatus = response.status;
+            if (response.status !== 200) {
+                if (!_fetchStats.warned || Date.now() - _fetchStats.warned > 5000) {
+                    _fetchStats.warned = Date.now();
+                    logToFile('[抓取异常] HTTP ' + response.status + ' ' + _shortUrl(url) + '（最终地址 ' + String(response.url || '').slice(-60) + '）');
+                }
+            } else if (response.redirected && response.url && response.url.indexOf('challenge') >= 0) {
+                logToFile('[抓取异常] 被重定向到验证页: ' + String(response.url).slice(-80));
+            }
             const { doc, sliced } = _parseThreadDoc(html);
             const firstPost = doc.querySelector(sliced ? 'div[id^="post_"]' : '#postlist > div[id^="post_"]');
+            if (!firstPost) {
+                // 没找到首楼：多半不是帖子页（WAF 访问验证页 / 登录页 / 404），把特征记下来。
+                // 连续几次出现就说明站点已经在拦这些请求了，继续刷只会更严重
+                _fetchFailStreak++;
+                const head = html.slice(0, 400).replace(/\s+/g, ' ');
+                logToFile('[抓取异常] ' + _shortUrl(url) + ' 返回 ' + Math.round(html.length / 1024) + 'KB 但找不到首楼' +
+                    '（连续 ' + _fetchFailStreak + ' 次）。开头: ' + head.slice(0, 160));
+            } else if (_fetchFailStreak) {
+                logToFile('[抓取异常] 恢复正常（之前连续 ' + _fetchFailStreak + ' 次异常）');
+                _fetchFailStreak = 0;
+            }
 
             let data = { images: [], allImages: [], magnets: [], ed2ks: [], torrents: [], txts: [], archives: [], locked: null };
             if (firstPost) {
@@ -3039,7 +3081,7 @@
             }
             if (tooltip.style.display === 'none') return;   // 期间鼠标已经移开
             if (data && data.images.length > 0) {
-                tooltip.innerHTML = data.images.map(src => `<img src="${src}" style="max-width:240px; max-height:200px; object-fit:cover; margin-right:5px; border-radius:3px;">`).join('');
+                tooltip.innerHTML = data.images.map(src => `<img src="${src}" loading="lazy" decoding="async" fetchpriority="low" style="max-width:240px; max-height:200px; object-fit:cover; margin-right:5px; border-radius:3px;">`).join('');
             } else {
                 tooltip.innerHTML = '<span style="color:#999;font-size:12px;">无预览图</span>';
             }
@@ -3702,7 +3744,7 @@
                 imgWrap.style.cssText = 'overflow-x:auto; white-space:nowrap; padding:4px 0;';
                 data.images.forEach((src, i) => {
                     const img = document.createElement('img');
-                    img.src = src;
+                    img.loading = 'lazy'; img.decoding = 'async'; img.fetchPriority = 'low'; img.src = src;
                     img.dataset.idx = i;
                     img.style.cssText = 'max-height:120px; max-width:100%; object-fit:cover; border-radius:4px; margin-right:6px; cursor:pointer; display:inline-block; vertical-align:top;';
                     imgWrap.appendChild(img);
@@ -3711,7 +3753,7 @@
                 // 搜索页卡片比一览页宽，堆叠模式下原尺寸大图会把卡片撑到 800px+，
                 // 这里用 max-width + max-height 双约束（width/height:auto 才能保比例不拉伸）
                 imgWrap.style.cssText = 'text-align:center;';
-                imgWrap.innerHTML = data.images.map((src, i) => `<img src="${src}" data-idx="${i}" style="max-width:100%; max-height:220px; width:auto; height:auto; border-radius:4px; margin:0 auto 6px; cursor:pointer; display:block;">`).join('');
+                imgWrap.innerHTML = data.images.map((src, i) => `<img src="${src}" loading="lazy" decoding="async" fetchpriority="low" data-idx="${i}" style="max-width:100%; max-height:220px; width:auto; height:auto; border-radius:4px; margin:0 auto 6px; cursor:pointer; display:block;">`).join('');
             }
             imgWrap.addEventListener('click', (e) => {
                 if (e.target.tagName === 'IMG') {
@@ -5882,7 +5924,7 @@
                 if (_isScroll) {
                     slice.forEach((src) => {
                         const img = document.createElement('img');
-                        img.src = src;
+                        img.loading = 'lazy'; img.decoding = 'async'; img.fetchPriority = 'low'; img.src = src;
                         img.dataset.idx = _shown++;
                         img.style.cssText = `max-height:${STATE.imageSize}; max-width:100%; object-fit:cover; border-radius:4px; margin-right:6px; cursor:pointer; display:inline-block; vertical-align:top;`;
                         imgWrap.appendChild(img);
@@ -5891,7 +5933,7 @@
                     // 默认纵向堆叠模式（用临时容器接管 innerHTML，再逐个子节点搬进来，保持追加顺序）
                     const tmp = document.createElement('div');
                     const _h = _multiImg ? `max-height:${STATE.imageSize};` : '';
-                    tmp.innerHTML = slice.map(src => `<img src="${src}" data-idx="${_shown++}" style="${_h} max-width:100%; height:auto; object-fit:contain; border-radius:4px; cursor:pointer;">`).join('');
+                    tmp.innerHTML = slice.map(src => `<img src="${src}" loading="lazy" decoding="async" fetchpriority="low" data-idx="${_shown++}" style="${_h} max-width:100%; height:auto; object-fit:contain; border-radius:4px; cursor:pointer;">`).join('');
                     while (tmp.firstChild) imgWrap.appendChild(tmp.firstChild);
                 }
             };
@@ -6393,33 +6435,57 @@
                 // 多列卡片里链接面板是吸顶的一部分，列表高度压小一点，避免吸顶区过高
                 const linkListMax = stickyHost ? '110px' : '200px';
                 linkListDiv.style.cssText = `max-height:${linkListMax}; overflow-y:auto; background:#f8f9fa; padding:8px; border-radius:3px;`;
-                everyLink.forEach(link => {
-                    const lineDiv = document.createElement('div');
-                    lineDiv.className = 'custom-link-row';
-                    lineDiv.style.cssText = 'display:flex; align-items:center; gap:4px; padding:2px 0; border-bottom:1px solid #eee;';
-                    const linkText = document.createElement('span');
-                    linkText.style.cssText = 'flex:1; font-size:11px; word-break:break-all; font-family:monospace;';
-                    linkText.textContent = link;
-                    lineDiv.appendChild(linkText);
+                // 合集帖可能有几百条链接，一次全建出来会把整页撑到几万个节点，
+                // 之后每次样式重算/排版都变成整页级别（真实页面上实测单次几百毫秒到几十秒）。
+                // 先建前 60 条，其余点「展开全部」再建
+                const LINK_ROW_MAX = 60;
+                const _renderRows = (from, count) => {
+                    progress('渲染链接行 ' + Math.min(from + count, everyLink.length) + '/' + everyLink.length);
+                    const frag = document.createDocumentFragment();
+                    everyLink.slice(from, from + count).forEach(link => {
+                        const lineDiv = document.createElement('div');
+                        lineDiv.className = 'custom-link-row';
+                        lineDiv.style.cssText = 'display:flex; align-items:center; gap:4px; padding:2px 0; border-bottom:1px solid #eee;';
+                        const linkText = document.createElement('span');
+                        linkText.style.cssText = 'flex:1; font-size:11px; word-break:break-all; font-family:monospace;';
+                        linkText.textContent = link;
+                        lineDiv.appendChild(linkText);
 
-                    const lineCopyBtn = document.createElement('button');
-                    lineCopyBtn.type = 'button'; lineCopyBtn.textContent = '复制';
-                    lineCopyBtn.style.cssText = 'font-size:11px; cursor:pointer; padding:2px 8px; background:#6c757d; color:#fff; border:none; border-radius:3px; flex-shrink:0; font-weight:bold;';
-                    lineCopyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(link).then(() => { lineCopyBtn.textContent = '已复制'; setTimeout(() => lineCopyBtn.textContent = '复制', 1500); }); };
-                    lineDiv.appendChild(lineCopyBtn);
+                        const lineCopyBtn = document.createElement('button');
+                        lineCopyBtn.type = 'button'; lineCopyBtn.textContent = '复制';
+                        lineCopyBtn.style.cssText = 'font-size:11px; cursor:pointer; padding:2px 8px; background:#6c757d; color:#fff; border:none; border-radius:3px; flex-shrink:0; font-weight:bold;';
+                        lineCopyBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); navigator.clipboard.writeText(link).then(() => { lineCopyBtn.textContent = '已复制'; setTimeout(() => lineCopyBtn.textContent = '复制', 1500); }); };
+                        lineDiv.appendChild(lineCopyBtn);
 
-                    const linePushBtn = document.createElement('button');
-                    linePushBtn.type = 'button'; linePushBtn.textContent = '☁️';
-                     linePushBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:2px 16px; background:#fd7e14; color:#fff; border:none; border-radius:3px; flex-shrink:0; font-weight:bold;';
-                    linePushBtn.title = '推送到115';
-                    linePushBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); pushLinksTo115([link], linePushBtn); };
-                    lineDiv.appendChild(linePushBtn);
+                        const linePushBtn = document.createElement('button');
+                        linePushBtn.type = 'button'; linePushBtn.textContent = '☁️';
+                        linePushBtn.style.cssText = 'font-size:12px; cursor:pointer; padding:2px 16px; background:#fd7e14; color:#fff; border:none; border-radius:3px; flex-shrink:0; font-weight:bold;';
+                        linePushBtn.title = '推送到115';
+                        linePushBtn.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); pushLinksTo115([link], linePushBtn); };
+                        lineDiv.appendChild(linePushBtn);
 
-                    // 推送单条并按帖子标题重命名
-                    lineDiv.appendChild(offline115MakeTitleBtn(linePushBtn, [link], postTitle, '☁️✏️'));
+                        // 推送单条并按帖子标题重命名
+                        lineDiv.appendChild(offline115MakeTitleBtn(linePushBtn, [link], postTitle, '☁️✏️'));
 
-                    linkListDiv.appendChild(lineDiv);
-                });
+                        frag.appendChild(lineDiv);
+                    });
+                    linkListDiv.appendChild(frag);
+                    return Math.min(from + count, everyLink.length);
+                };
+                let _renderedRows = _renderRows(0, LINK_ROW_MAX);
+                if (everyLink.length > LINK_ROW_MAX) {
+                    // 剩下的链接按需再建，避免一上来就把 DOM 撑爆
+                    const moreRowsBtn = document.createElement('button');
+                    moreRowsBtn.type = 'button';
+                    moreRowsBtn.textContent = '展开其余 ' + (everyLink.length - LINK_ROW_MAX) + ' 条';
+                    moreRowsBtn.style.cssText = 'font-size:11px; margin-top:4px; cursor:pointer; padding:3px 10px; background:#e9ecef; border:1px solid #ccc; border-radius:3px;';
+                    moreRowsBtn.onclick = (ev) => {
+                        ev.preventDefault(); ev.stopPropagation();
+                        _renderedRows = _renderRows(_renderedRows, everyLink.length);
+                        moreRowsBtn.remove();
+                    };
+                    linkListDiv.appendChild(moreRowsBtn);
+                }
                 linkWrap.appendChild(linkListDiv);
 
                 if (everyLink.length > 10) {
@@ -6533,6 +6599,11 @@
                 const batch = cbs.slice(i, i + CONCURRENCY);
                 btnExtract.innerText = `提取中... (${i + 1}-${Math.min(i + CONCURRENCY, cbs.length)}/${cbs.length})`;
                 await Promise.all(batch.map(cb => extractSingleThread(cb)));
+                if (fetchFailStreak() >= 3) {
+                    logToFile('[提取中止] 连续 ' + fetchFailStreak() + ' 个帖子抓不到正文，已停止提取（可能触发了站点访问验证）');
+                    showToast('⚠️ 连续抓不到帖子内容，已停止提取。稍等一会儿刷新页面再试', 'error');
+                    break;
+                }
                 if (i + CONCURRENCY < cbs.length) {
                     await new Promise(r => setTimeout(r, DELAY));
                 }
@@ -6552,7 +6623,17 @@
             }
             for (let i = 0; i < cbs.length; i++) {
                 await extractSingleThread(cbs[i]);
-                if (cbs.length > 12 && i + 1 < cbs.length) await new Promise(r => setTimeout(r, 60));
+                // 站点开始返回「不是帖子页」的内容（访问验证 / 登录 / 404）就停下来：
+                // 继续刷只会让拦截更狠，而且这时候最容易出现「页面无响应」
+                if (fetchFailStreak() >= 3) {
+                    logToFile('[提取中止] 连续 ' + fetchFailStreak() + ' 个帖子抓不到正文，已停止提取（可能触发了站点访问验证）');
+                    showToast('⚠️ 连续抓不到帖子内容，已停止提取。稍等一会儿刷新页面再试', 'error');
+                    break;
+                }
+                if (cbs.length > 12 && i + 1 < cbs.length) {
+                    // 请求之间留间隔：一次性几十个请求打过去，既容易被 WAF 拦，也让主线程一直有活干
+                    await new Promise(r => setTimeout(r, 200));
+                }
             }
         }
         btnExtract.innerText = '提取内容 (图/磁力/种子/txt/压缩包)';
