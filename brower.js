@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.51
+// @version      15.52
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -156,7 +156,14 @@
         return b ? b.type : null;
     };
 
-    const saveState = (key, value) => { GM_setValue(key, value); };
+    // 存储写入也是同步 IPC（Tampermonkey 里 GM_setValue 会等扩展回应），
+    // 卡顿排查时如果它耗时异常要能看见 —— 写进日志服务，不占主线程等太久
+    const saveState = (key, value) => {
+        const _t0 = performance.now();
+        GM_setValue(key, value);
+        const _ms = performance.now() - _t0;
+        if (_ms > 500) { try { logToFile('[存储] GM_setValue ' + key + ' 耗时 ' + Math.round(_ms) + 'ms（同步阻塞）'); } catch (e) {} }
+    };
 
     // ---- 隐藏记录的条目归一化 ----
     // 历史上有过三种写法：[tid, ts]、纯 tid 字符串、{tid, ts} 对象（云备份/本地备份还原时混进来）。
@@ -1158,7 +1165,7 @@
     //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
     //   ② 帧末尾有多少时间花在样式重算 + 布局上
     // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
-    const SCRIPT_VERSION = '15.51';
+    const SCRIPT_VERSION = '15.52';
     const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
     const _spanStack = [];
     const _spanStart = (label) => { const s = { label, t0: performance.now() }; _spanStack.push(s); progress(label); return s; };
@@ -1861,9 +1868,42 @@
     };
 
     // ================= 115 网盘离线下载 API =================
+    // 每个 GM 请求都过一层：① 出进度标签（卡死检测看得出卡在哪个请求上）
+    // ② 记慢请求（>1.5s 写日志，含调用本身耗时和响应大小）
+    // ③ 统一加 20 秒超时，避免请求永远挂着
+    // 「调用本身耗时」和「回调耗时」分开记：如果某次 GM_xmlhttpRequest 的**调用**卡住几十秒，
+    // 那就是扩展层同步阻塞，和 115 服务器无关
+    const gmXhrTracked = (opts) => {
+        const t0 = performance.now();
+        const label = String(opts.method || 'GET').toUpperCase() + ' ' +
+            String(opts.url || '').replace(/^https?:\/\//, '').split('?')[0].slice(0, 48);
+        progress('115: 请求 ' + label);
+        const _wrap = (fn, kind) => (r) => {
+            const ms = performance.now() - t0;
+            if (ms > 1500) {
+                logToFile('[115 请求] ' + label + ' ' + kind + ' 耗时 ' + Math.round(ms) + 'ms' +
+                    (r && r.responseText ? '，响应 ' + Math.round(r.responseText.length / 1024) + 'KB' : ''));
+            }
+            progress('115: 请求完成 ' + label + ' ' + Math.round(ms) + 'ms');
+            if (typeof fn === 'function') { try { fn(r); } catch (e) { logToFile('[115 请求] ' + label + ' 回调异常: ' + (e && e.message)); } }
+        };
+        const o2 = Object.assign({ timeout: 20000 }, opts);
+        o2.onload = _wrap(opts.onload, 'onload');
+        o2.onerror = _wrap(opts.onerror, 'onerror');
+        o2.ontimeout = _wrap(opts.ontimeout, 'timeout');
+        try {
+            const ret = GM_xmlhttpRequest(o2);
+            const callMs = performance.now() - t0;
+            if (callMs > 500) logToFile('[115 请求] ' + label + ' 调用本身耗时 ' + Math.round(callMs) + 'ms（同步阻塞）');
+            return ret;
+        } catch (e) {
+            logToFile('[115 请求] ' + label + ' 调用失败: ' + (e && e.message));
+            return undefined;
+        }
+    };
     const api115 = {
         get: (url) => new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
+            gmXhrTracked({
                 method: 'GET', url,
                 headers: { 'Accept': 'application/json, text/javascript, */*; q=0.01' },
                 onload: (r) => { try { resolve(JSON.parse(r.responseText)); } catch(e) { reject(new Error('解析失败')); } },
@@ -1872,7 +1912,7 @@
             });
         }),
         post: (url, data) => new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
+            gmXhrTracked({
                 method: 'POST', url,
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -1886,7 +1926,7 @@
             });
         }),
         postForm: (url, data) => new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
+            gmXhrTracked({
                 method: 'POST', url,
                 data: new URLSearchParams(data).toString(),
                 headers: {
@@ -1901,7 +1941,7 @@
         }),
         // 直接发送已编码的字符串，不做二次编码
         postRaw: (url, bodyString) => new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
+            gmXhrTracked({
                 method: 'POST', url,
                 data: bodyString,
                 headers: {
@@ -1923,7 +1963,9 @@
     };
 
     const offline115AddTask = async (url, cid) => {
+        progress('115: 提交离线任务（取签名）');
         const auth = await offline115GetSign();
+        progress('115: 提交离线任务 POST ' + String(url).slice(-36));
         // 手动拼接 body，url 只编码一次
         let body = `uid=${encodeURIComponent(auth.uid)}&sign=${encodeURIComponent(auth.sign)}&time=${encodeURIComponent(auth.time)}&url=${encodeURIComponent(url)}`;
         if (cid && cid !== '0') body += `&wp_path_id=${encodeURIComponent(cid)}`;
