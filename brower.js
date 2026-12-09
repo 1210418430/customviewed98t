@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         论坛小脚本-全能看帖与提取辅助
 // @namespace    http://tampermonkey.net/
-// @version      15.47
+// @version      15.48
 // @description  无缝翻页、悬浮预览、资源提取、屏蔽高亮关键词、按用户/UID屏蔽、已读记忆、修复复制Bug、115离线下载、书签收藏与云备份
 // @author       鲜切红薯片
 //
@@ -1122,7 +1122,7 @@
     //   ① 帧里跑过哪些脚本（函数名 / 地址 / 耗时 / 由谁触发）
     //   ② 帧末尾有多少时间花在样式重算 + 布局上
     // 再配合本脚本自己打的「执行段」，一条长帧就能拆成：本脚本 JS / 浏览器排版 / 其他脚本。
-    const SCRIPT_VERSION = '15.47';
+    const SCRIPT_VERSION = '15.48';
     const _perfSpans = [];                       // 最近的执行段 {label, t0, t1}（已结束的）
     const _spanStack = [];
     const _spanStart = (label) => { const s = { label, t0: performance.now() }; _spanStack.push(s); progress(label); return s; };
@@ -2784,31 +2784,52 @@
         }
 
         // 第二步：bencode 解析，定位 info 字典的原始字节范围
+        // ⚠️ 旧实现的循环全是「一直往后找某个字节」的写法，没有任何边界检查：
+        //     while (bytes[cp] !== 0x3A) cp++   /   while (bytes[pos] !== 0x65) pos++
+        // 种子被截断（下载到一半、超时）、或者附件地址返回的其实是登录页/WAF 验证页/404 页面时，
+        // 越界后 bytes[cp] 变成 undefined，永远不等于 0x3A / 0x65 → 死循环，且不抛错。
+        // 主线程被它 100% 占住、日志也跟着断，Chrome 直接弹「页面无响应」。
+        // 提取时一个帖子最多读 12 个附件，100 个帖子就是上千次，只要有一个坏种子就会永久卡死。
+        // 这里改成严格有界的解析：任何越界/格式不对立刻抛错，退化成「这个附件转不了磁力」，不会卡住页面。
         const td = new TextDecoder();
+        const total = bytes.length;
         let pos = 0;
+        const fail = (why) => { throw new Error(why || 'bencode 格式错误'); };
+        let _steps = 0;
 
         const parseString = () => {
+            if (++_steps > 200000) fail('bencode 结构过大');
             let cp = pos;
-            while (bytes[cp] !== 0x3A) cp++;
-            const len = parseInt(td.decode(bytes.slice(pos, cp)));
+            while (cp < total && bytes[cp] !== 0x3A) cp++;
+            if (cp >= total) fail('缺少字符串长度分隔符');
+            const digits = td.decode(bytes.subarray(pos, cp));
+            if (cp - pos > 20 || !/^\d+$/.test(digits)) fail('字符串长度非法');
+            const len = Number(digits);
             pos = cp + 1;
-            const s = td.decode(bytes.slice(pos, pos + len));
+            if (!Number.isFinite(len) || pos + len > total) fail('字符串越界');
+            const s = td.decode(bytes.subarray(pos, pos + len));
             pos += len;
             return s;
         };
 
-        const skip = () => {
-            if (bytes[pos] === 0x69) {        // 'i' integer
+        const skip = (depth) => {
+            if (++_steps > 200000) fail('bencode 结构过大');
+            if (depth > 64) fail('bencode 嵌套过深');
+            const c = bytes[pos];
+            if (c === undefined) fail('数据提前结束');
+            if (c === 0x69) {                       // i<整数>e
+                const e = bytes.indexOf(0x65, pos + 1);
+                if (e < 0) fail('整数缺少结束符');
+                pos = e + 1;
+            } else if (c === 0x6C) {                // l...e 列表
                 pos++;
-                while (bytes[pos] !== 0x65) pos++;
+                while (pos < total && bytes[pos] !== 0x65) skip(depth + 1);
+                if (bytes[pos] !== 0x65) fail('列表缺少结束符');
                 pos++;
-            } else if (bytes[pos] === 0x6C) {  // 'l' list
+            } else if (c === 0x64) {                // d...e 字典
                 pos++;
-                while (bytes[pos] !== 0x65) skip();
-                pos++;
-            } else if (bytes[pos] === 0x64) {  // 'd' dict
-                pos++;
-                while (bytes[pos] !== 0x65) { parseString(); skip(); }
+                while (pos < total && bytes[pos] !== 0x65) { parseString(); skip(depth + 1); }
+                if (bytes[pos] !== 0x65) fail('字典缺少结束符');
                 pos++;
             } else {
                 parseString();
@@ -2816,22 +2837,25 @@
         };
 
         let infoStart = -1, infoEnd = -1;
-        if (bytes[pos] === 0x64) {
-            pos++; // skip 'd'
-            while (pos < bytes.length && bytes[pos] !== 0x65) {
+        try {
+            if (bytes[pos] !== 0x64) return { error: '不是有效的种子文件（顶层不是字典）' };
+            pos++; // 跳过顶层 'd'
+            while (pos < total && bytes[pos] !== 0x65) {
                 const key = parseString();
                 if (key === 'info') {
                     infoStart = pos;
-                    skip();
+                    skip(0);
                     infoEnd = pos;
                     break;
                 } else {
-                    skip();
+                    skip(0);
                 }
             }
-}
+        } catch (e) {
+            return { error: '种子解析中止：' + (e && e.message) };
+        }
 
-        if (infoStart < 0) return { error: '种子文件中未找到 info 段' };
+        if (infoStart < 0 || infoEnd <= infoStart) return { error: '种子文件中未找到 info 段' };
 
         // 第三步：SHA-1 哈希 info 原始字节
         const infoBytes = bytes.slice(infoStart, infoEnd);
